@@ -219,7 +219,7 @@ def _read_token() -> str:
     return read_yandex_token(TOKEN_FILE)
 
 
-def main(argv=None):
+def main(argv=None, *, progress_cb=None, result_out: dict | None = None):
     from .pipeline import (
         build_dry_run_summary,
         list_deleted_playlists,
@@ -321,7 +321,10 @@ def main(argv=None):
             cleanup_after_restore=bool(cfg.get('cleanup_after_restore', True)),
             upgrade_ugc_to_yandex_catalog=bool(cfg.get('upgrade_ugc_to_yandex_catalog', True)),
             include_existing_unavailable=bool(args.include_existing_unavailable),
+            progress_cb=progress_cb,
         )
+        if result_out is not None:
+            result_out.update(report)
         ledger = load_ledger(args.output, state_data['account_uid'])
         if args.state.resolve() == STATE.resolve():
             sched_status = read_json(SCHEDULER_STATUS_FILE) or None if SCHEDULER_STATUS_FILE.is_file() else None

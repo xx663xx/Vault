@@ -581,9 +581,20 @@ class TelegramBotController:
         from .os_scheduler import sync_scheduler_if_installed
         return sync_scheduler_if_installed()
 
-    def _default_update_runner(self) -> tuple[bool, str]:
+    def _call_update_runner(self, *, progress_cb=None) -> tuple[bool, str]:
+        kwargs: dict = {}
+        if progress_cb is not None:
+            try:
+                params = inspect.signature(self.update_runner).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or "progress_cb" in params:
+                    kwargs["progress_cb"] = progress_cb
+            except (TypeError, ValueError):
+                pass
+        return self.update_runner(**kwargs)
+
+    def _default_update_runner(self, *, progress_cb=None) -> tuple[bool, str]:
         from .monitor import main as monitor_main
-        rc = monitor_main([])
+        rc = monitor_main([], progress_cb=progress_cb)
         if rc == 0:
             lr = self._last_run()
             new_ev = int(lr.get("new_events") or 0)
@@ -609,6 +620,7 @@ class TelegramBotController:
         include_existing: bool = False,
         apply_writes: bool | None = None,
         force_retry: bool = False,
+        progress_cb=None,
     ) -> tuple[bool, str]:
         """Invoke restore_runner while passing only keyword arguments it accepts (supports test stubs)."""
         kwargs: dict = {}
@@ -621,6 +633,8 @@ class TelegramBotController:
                 kwargs["apply_writes"] = apply_writes
             if has_varkw or "force_retry" in params:
                 kwargs["force_retry"] = force_retry
+            if progress_cb is not None and (has_varkw or "progress_cb" in params):
+                kwargs["progress_cb"] = progress_cb
         except (TypeError, ValueError):
             pass
         return self.restore_runner(track_id, **kwargs)
@@ -632,6 +646,7 @@ class TelegramBotController:
         include_existing: bool = False,
         apply_writes: bool | None = None,
         force_retry: bool = False,
+        progress_cb=None,
     ) -> tuple[bool, str]:
         from .restore import main as restore_main
 
@@ -645,8 +660,9 @@ class TelegramBotController:
             argv.append("--include-existing-unavailable")
         if track_id:
             argv += ["--track-id", str(track_id)]
+        report: dict = {}
         try:
-            rc = restore_main(argv)
+            rc = restore_main(argv, progress_cb=progress_cb, result_out=report)
             if rc == 42:
                 return False, "⏳ Сейчас уже выполняется другая операция Vault. Дождись завершения."
             if rc == 0:
@@ -662,14 +678,39 @@ class TelegramBotController:
                         )
                     err = item.get("last_error") or _short_problem_tag(item)
                     return False, f"Трек {track_id}: {err}"
-                if include_existing:
-                    stuck = len(self._stuck_tracks())
-                    if stuck:
-                        return True, f"Массовое восстановление завершено. Требуют внимания: {stuck}."
-                    return True, "✅ Массовое восстановление завершено. Все найденные треки добавлены в плейлисты."
-                if not should_apply:
-                    return True, "✅ Поиск завершен (режим только чтение: автовосстановление выключено)."
-                return True, "✅ Восстановление завершено."
+
+                restored = report.get("session_restored") or []
+                ready = report.get("session_ready") or []
+                failed = report.get("session_failed") or []
+                skipped = int(report.get("cooldown_skipped") or 0)
+                stuck = len(self._stuck_tracks())
+
+                lines: list[str] = []
+                if restored:
+                    lines.append(f"✅ Восстановлено: {len(restored)}")
+                    for name in restored[:8]:
+                        lines.append(f"• {_shorten(name, 46)}")
+                    if len(restored) > 8:
+                        lines.append(f"…и еще {len(restored) - 8}")
+                elif ready:
+                    lines.append(f"✅ Найдено и подготовлено: {len(ready)} (режим только чтение – автовосстановление выключено)")
+                    for name in ready[:6]:
+                        lines.append(f"• {_shorten(name, 46)}")
+                elif skipped and not failed:
+                    lines.append(
+                        f"ℹ️ Треки в очереди сейчас на паузе повтора ({skipped}). "
+                        "Чтобы проверить конкретный трек сразу, открой его в «Требуют внимания»."
+                    )
+                elif failed:
+                    lines.append(f"⚠️ Не удалось найти автоматически: {len(failed)}")
+                else:
+                    lines.append("✅ Восстановление завершено." if should_apply else "✅ Поиск завершен.")
+
+                if failed and (restored or ready):
+                    lines.append(f"\n⚠️ Остались в «Требуют внимания»: {stuck}")
+                elif stuck and not failed and not skipped:
+                    lines.append(f"\n📋 Требуют внимания: {stuck}")
+                return True, "\n".join(lines)
             return False, f"⚠️ Восстановление завершилось с кодом {rc}."
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
@@ -1104,6 +1145,45 @@ class TelegramBotController:
                 return
         self.api.send_message(self.chat_id, text, kb)
 
+    def _format_live_progress(self, op_label: str, info: dict) -> str:
+        kind = info.get("kind")
+        if kind == "restore":
+            idx = max(1, int(info.get("index") or 1))
+            total = max(idx, int(info.get("total") or idx))
+            restored = info.get("restored") or []
+            ready = info.get("ready") or []
+            failed = info.get("failed") or []
+            completed = len(restored) + len(ready) + len(failed)
+            pct = int(round(100 * completed / total)) if total else 0
+            filled = max(0, min(10, int(round(10 * completed / total)))) if total else 0
+            bar = "▓" * filled + "░" * (10 - filled)
+            track = _shorten(str(info.get("track") or ""), 48)
+            stage = str(info.get("stage") or "Обработка…")
+
+            lines = [f"<b>⏳ {html.escape(op_label.capitalize())}</b>"]
+            if total > 1:
+                lines.append(f"Трек {idx} из {total} · <code>{bar}</code> {pct}%")
+            if track:
+                lines.append(f"Сейчас: <b>{html.escape(track)}</b>")
+            lines.append(f"Этап: {html.escape(stage)}")
+            if restored or ready or failed:
+                stats = []
+                if restored:
+                    stats.append(f"✅ восстановлено: {len(restored)}")
+                if ready:
+                    stats.append(f"📦 подготовлено: {len(ready)}")
+                if failed:
+                    stats.append(f"⚠️ не найдено: {len(failed)}")
+                lines.append("")
+                lines.append(" · ".join(stats))
+                recent = restored[-3:] if restored else ready[-3:]
+                for name in recent:
+                    lines.append(f"• {html.escape(_shorten(name, 44))}")
+            return "\n".join(lines)
+
+        stage = str(info.get("stage") or "Работаю…")
+        return f"<b>⏳ {html.escape(op_label.capitalize())}</b>\nЭтап: {html.escape(stage)}"
+
     def _run_long_action(
         self,
         op_label: str,
@@ -1114,7 +1194,7 @@ class TelegramBotController:
         msg_id: int | None = None,
         toast: str = "",
     ) -> None:
-        """Run a long operation without blocking the poll loop, editing one single progress message."""
+        """Run a long operation without blocking the poll loop, live-editing one single progress message."""
         with self._op_lock:
             if self._active_op is not None:
                 busy_msg = f"⏳ Сейчас уже выполняется: {self._active_op}. Дождись завершения."
@@ -1135,9 +1215,34 @@ class TelegramBotController:
         else:
             target_mid = self._send_progress(progress_text, None)
 
+        last_edit = [time.monotonic()]
+        last_text = [progress_text]
+        last_completed = [-1]
+
+        def _progress_cb(info: dict) -> None:
+            if target_mid is None:
+                return
+            rendered = self._format_live_progress(op_label, info)
+            if rendered == last_text[0]:
+                return
+            now_m = time.monotonic()
+            completed = len(info.get("restored") or []) + len(info.get("ready") or []) + len(info.get("failed") or [])
+            # Always flush immediately when a track completes; throttle intermediate stage updates to ~1.8s.
+            if completed == last_completed[0] and (now_m - last_edit[0]) < 1.8:
+                return
+            last_edit[0] = now_m
+            last_text[0] = rendered
+            last_completed[0] = completed
+            self.api.edit_message(self.chat_id, int(target_mid), rendered, None)
+
         def _runner():
             try:
-                final_text, final_kb = worker_fn()
+                try:
+                    params = inspect.signature(worker_fn).parameters
+                    wants_cb = len(params) >= 1
+                except (TypeError, ValueError):
+                    wants_cb = False
+                final_text, final_kb = worker_fn(_progress_cb) if wants_cb else worker_fn()
                 self._finish_progress(target_mid, final_text, final_kb)
             except Exception as exc:
                 logger.exception("Ошибка фоновой операции '%s': %s", op_label, exc)
@@ -1231,8 +1336,14 @@ class TelegramBotController:
         from .pipeline import list_existing_unavailable
         count = len(list_existing_unavailable(self._catalog_state(), ledger=self._ledger()))
 
-        def _work():
-            _, summary = self._call_restore_runner(None, include_existing=True, apply_writes=True, force_retry=True)
+        def _work(progress_cb):
+            _, summary = self._call_restore_runner(
+                None,
+                include_existing=True,
+                apply_writes=True,
+                force_retry=True,
+                progress_cb=progress_cb,
+            )
             stuck = self._stuck_tracks()
             kb_rows: list[list[tuple[str, str]]] = []
             if stuck:
@@ -1372,8 +1483,8 @@ class TelegramBotController:
                 self.api.answer_callback(cb_id, "Вариант одобрен, загрузится в текущем запуске")
             return
 
-        def _work():
-            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True)
+        def _work(progress_cb):
+            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True, progress_cb=progress_cb)
             return html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]])
 
         self._run_long_action(
@@ -1479,8 +1590,8 @@ class TelegramBotController:
                 self.api.answer_callback(cb_id, "Проверка уже выполняется прямо сейчас.")
             return
 
-        def _work():
-            _, summary = self.update_runner()
+        def _work(progress_cb):
+            _, summary = self._call_update_runner(progress_cb=progress_cb)
             body, kb = self.render_home()
             return f"{html.escape(summary)}\n\n{body}", kb
 
@@ -1498,15 +1609,27 @@ class TelegramBotController:
             if cb_id:
                 self.api.answer_callback(cb_id, "Восстановление уже идет в текущем запуске.")
             return
+        count = len(self._stuck_tracks())
 
-        def _work():
+        def _work(progress_cb):
             # Respect auto_restore_real_playlists (read-only if OFF) and retry cooldowns!
-            _, summary = self._call_restore_runner(None, apply_writes=None, force_retry=False)
-            return html.escape(summary), _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]])
+            _, summary = self._call_restore_runner(
+                None,
+                apply_writes=None,
+                force_retry=False,
+                progress_cb=progress_cb,
+            )
+            stuck = self._stuck_tracks()
+            kb_rows: list[list[tuple[str, str]]] = []
+            if stuck:
+                kb_rows.append([(f"📋 Требуют внимания ({len(stuck)})", "menu:queue"), ("◀️ Главное меню", "menu:home")])
+            else:
+                kb_rows.append([("📜 История", "menu:history"), ("◀️ Главное меню", "menu:home")])
+            return html.escape(summary), _kb(kb_rows)
 
         self._run_long_action(
             "повтор поиска очереди",
-            "⏳ Повторяю поиск для очереди…",
+            f"⏳ Повторяю поиск для очереди ({count})…",
             _work,
             cb_id=cb_id,
             msg_id=msg_id,
@@ -1520,8 +1643,8 @@ class TelegramBotController:
                 self.api.answer_callback(cb_id, "Конвейер уже запущен, трек проверится сейчас.")
             return
 
-        def _work():
-            _, summary = self._call_restore_runner(tid, apply_writes=None, force_retry=True)
+        def _work(progress_cb):
+            _, summary = self._call_restore_runner(tid, apply_writes=None, force_retry=True, progress_cb=progress_cb)
             item = (self._ledger().get("tracks") or {}).get(tid) or {}
             rows: list[list[tuple[str, str]]] = []
             if item.get("status") in ("ready", "copy_ready") and not self._cfg().get("auto_restore_real_playlists"):
@@ -1545,8 +1668,8 @@ class TelegramBotController:
                 self.api.answer_callback(cb_id, "Конвейер уже выполняется.")
             return
 
-        def _work():
-            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True)
+        def _work(progress_cb):
+            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True, progress_cb=progress_cb)
             return html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]])
 
         self._run_long_action(
@@ -1734,8 +1857,8 @@ class TelegramBotController:
                 self.api.send_message(self.chat_id, "⏳ Проверка медиатеки уже выполняется прямо сейчас.")
                 return
 
-            def _work():
-                _, summary = self.update_runner()
+            def _work(progress_cb):
+                _, summary = self._call_update_runner(progress_cb=progress_cb)
                 body, kb = self.render_home()
                 return f"{html.escape(summary)}\n\n{body}", kb
 

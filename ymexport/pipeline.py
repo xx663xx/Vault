@@ -309,6 +309,7 @@ def acquire_copy_source(
     *,
     allow_external: bool = True,
     notify=print,
+    stage_cb=None,
 ) -> dict:
     """Resolve either an alternate Yandex catalog track or a verified local MP3 with exact metadata/cover."""
     from .restore import (
@@ -346,10 +347,18 @@ def acquire_copy_source(
         entry.update(status="metadata_incomplete", last_error="Недостаточно метаданных (нет названия или исполнителя).")
         return entry
 
+    def _stage(msg: str) -> None:
+        if stage_cb is not None:
+            try:
+                stage_cb(msg)
+            except Exception:
+                pass
+
     # Enrich missing duration_ms / album via iTunes/Deezer when Yandex stripped metadata from old gray tracks.
     enriched_cover_url = ""
     duration_was_enriched = False
     if not tags.get("duration_ms") and allow_external:
+        _stage("🔍 Уточняю длительность и релиз (iTunes/Deezer)…")
         enriched = enrich_missing_metadata(source_meta)
         if enriched.get("duration_ms"):
             tags["duration_ms"] = enriched["duration_ms"]
@@ -363,6 +372,7 @@ def acquire_copy_source(
         enriched_cover_url = enriched.get("artwork_url") or ""
 
     # 1. Try finding the exact version under another available ID in Yandex Music catalog.
+    _stage("🔍 Ищу дубликат в каталоге Яндекса…")
     replacement = find_yandex_replacement(client, source_meta, probe_matches=probe_matches)
     if replacement:
         notify(f"[{track_id}] Найден точный дубликат в Яндексе: ID {replacement['track_id']}")
@@ -547,6 +557,7 @@ def acquire_copy_source(
         entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - dur_ms / 1000.0), 2) if dur_ms else 0.0
 
     if audio_path is None and allow_external:
+        _stage("🌐 Ищу на SoundCloud, YouTube и Bandcamp…")
         notify(f"[{track_id}] Ищу на SoundCloud, YouTube и Bandcamp: {tags['artist']} - {tags['title']}...")
         search_net_errors: list[str] = []
         candidates = search_external_candidates(source_meta, error_sink=search_net_errors)
@@ -564,6 +575,8 @@ def acquire_copy_source(
             )
             return entry
         dl_dir = output_dir / "downloads" / re.sub(r"[^A-Za-z0-9_-]", "_", track_id)
+        if candidates:
+            _stage("⬇️ Скачиваю и проверяю качество звука…")
         winner_path, dl_meta, compared, err_msg = select_best_external_audio(
             candidates, dl_dir, tags["duration_ms"], probe, notify=notify,
         )
@@ -621,6 +634,7 @@ def acquire_copy_source(
         return entry
 
     # 3. Resolve best release artwork (manual cover -> Yandex -> local sidecar -> iTunes/Deezer -> source thumbnail).
+    _stage("🎨 Подбираю обложку и собираю MP3…")
     artwork_path = None
     cover_source = ""
     if custom_cover_url:
@@ -1554,8 +1568,9 @@ def _latest_loss_events(
     *,
     include_existing_unavailable: bool = False,
     only_track_id: str | None = None,
+    ledger: dict | None = None,
 ) -> dict[str, dict]:
-    """Merge memberships across repeated loss events, with opt-in support for pre-existing gray tracks."""
+    """Merge memberships across repeated loss events, plus active queued ledger items and opt-in pre-existing gray tracks."""
     losses: dict[str, dict] = {}
     for event in state.get("events", []):
         if event.get("kind") != "platform_unavailable":
@@ -1568,6 +1583,19 @@ def _latest_loss_events(
             merged_members = dict(prev.get("previous_memberships") or {})
             merged_members.update(event.get("previous_memberships") or {})
             losses[tid] = {**event, "previous_memberships": merged_members}
+
+    # Include tracks already present in the restore ledger (e.g., previously-unavailable tracks
+    # that entered 'Требуют внимания' and are waiting to be retried).
+    if not only_track_id and ledger:
+        for tid, item in (ledger.get("tracks") or {}).items():
+            tid_s = str(tid)
+            if tid_s in losses:
+                continue
+            if item.get("status") in ("restored", "ignored", "available_again"):
+                continue
+            synth = _synthetic_loss_event(state, tid_s)
+            if synth is not None:
+                losses[tid_s] = synth
 
     if include_existing_unavailable:
         for tid, track in (state.get("tracks") or {}).items():
@@ -1777,6 +1805,7 @@ def run_restore_pipeline(
     upgrade_ugc_to_yandex_catalog: bool = True,
     include_existing_unavailable: bool = False,
     notify=print,
+    progress_cb=None,
 ) -> dict:
     """Full daily pipeline: verify each missing ID -> find/prepare copy -> optionally apply to real playlists."""
     from .__main__ import locked
@@ -1795,13 +1824,57 @@ def run_restore_pipeline(
         raise ApiError("Аккаунт Яндекса отличается от аккаунта каталога.")
 
     upgraded_ids: list[str] = []
+    session_restored: list[str] = []
+    session_ready: list[str] = []
+    session_failed: list[str] = []
+    cooldown_skipped = 0
+
+    def _emit_progress(index: int, total: int, label: str, stage: str) -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb({
+                "kind": "restore",
+                "index": index,
+                "total": total,
+                "track": label,
+                "stage": stage,
+                "restored": list(session_restored),
+                "ready": list(session_ready),
+                "failed": list(session_failed),
+            })
+        except Exception:
+            pass
+
     with locked(output_dir):
         ledger = load_ledger(output_dir, uid)
         losses = _latest_loss_events(
             state,
             include_existing_unavailable=include_existing_unavailable,
             only_track_id=only_track_id,
+            ledger=ledger,
         )
+
+        # Pre-calculate actionable track count for accurate progress reporting (e.g. "3 из 10").
+        actionable_ids: list[str] = []
+        for tid in losses:
+            if only_track_id and tid != only_track_id:
+                continue
+            tr = state["tracks"].get(tid)
+            if not tr or tr.get("status") != "unavailable":
+                continue
+            existing_led = ledger["tracks"].get(tid) or {}
+            if not only_track_id and existing_led.get("status") == "ignored":
+                continue
+            if existing_led.get("status") == "restored" and existing_led.get("playback_verified"):
+                continue
+            msig = _manual_entry_signature(manual_sources_map.get(base_id(tid)), library_dir)
+            if not force_retry and _cooldown_active(existing_led, library_sig, cookies_sig, msig):
+                continue
+            actionable_ids.append(tid)
+        total_actionable = len(actionable_ids)
+        actionable_pos = {tid: idx + 1 for idx, tid in enumerate(actionable_ids)}
+
         for track_id, event in losses.items():
             if only_track_id and track_id != only_track_id:
                 continue
@@ -1829,6 +1902,7 @@ def run_restore_pipeline(
 
             entry = build_track_entry(state, track_id, event, ledger["tracks"].get(track_id))
             ledger["tracks"][track_id] = entry
+            track_label = f"{entry.get('artist') or ''} – {entry.get('title') or track_id}".strip(" –")
 
             # Skip tracks explicitly ignored by the user (including mid-run clicks) unless manually targeted.
             if not only_track_id and (entry.get("status") == "ignored" or is_track_ignored_on_disk(output_dir, track_id)):
@@ -1879,7 +1953,12 @@ def run_restore_pipeline(
             # or THIS track's manual source changed.
             manual_sig = _manual_entry_signature(manual_sources_map.get(base_id(track_id)), library_dir)
             if not force_retry and _cooldown_active(entry, library_sig, cookies_sig, manual_sig):
+                cooldown_skipped += 1
                 continue
+
+            cur_idx = actionable_pos.get(track_id, 1)
+            cur_total = max(total_actionable, cur_idx)
+            _emit_progress(cur_idx, cur_total, track_label, "🔍 Проверяю доступность в Яндексе…")
 
             # Re-verify source track ID before restoring.
             try:
@@ -1900,6 +1979,7 @@ def run_restore_pipeline(
                 if not entry.get("last_error"):
                     entry["last_error"] = "Одиночный и пакетный ответы API Яндекса противоречат друг другу; восстановление отложено."
                 save_ledger(output_dir, ledger)
+                session_failed.append(track_label)
                 continue
 
             # If copy_track_id was already recorded from a previous interrupted run, check it carefully!
@@ -1910,6 +1990,7 @@ def run_restore_pipeline(
                     d.get("status") == "done" for d in (entry.get("destinations") or {}).values()
                 ) else "failed", last_error=f"Временная ошибка проверки копии {existing_copy_id}; отложено до следующего запуска.")
                 save_ledger(output_dir, ledger)
+                session_failed.append(track_label)
                 continue
             if copy_state == "valid":
                 # Resume unfinished destinations even if a previous run temporarily set availability_unconfirmed.
@@ -1932,6 +2013,7 @@ def run_restore_pipeline(
                         output_dir,
                         allow_external=allow_external,
                         notify=notify,
+                        stage_cb=lambda msg, _i=cur_idx, _t=cur_total, _l=track_label: _emit_progress(_i, _t, _l, msg),
                     )
                     _set_retry_cooldown(entry, retry_not_found_days, library_sig, cookies_sig, manual_sig)
                     save_ledger(output_dir, ledger)
@@ -1944,6 +2026,7 @@ def run_restore_pipeline(
 
             if apply_writes and entry.get("status") in ("ready", "copy_ready", "partial", "failed"):
                 if entry.get("strategy") in ("ugc_upload", "yandex_catalog"):
+                    _emit_progress(cur_idx, cur_total, track_label, "⬆️ Загружаю в Яндекс и добавляю в плейлисты…")
                     try:
                         apply_track_restore(
                             client, uid, entry, ledger, output_dir,
@@ -1955,6 +2038,15 @@ def run_restore_pipeline(
                         entry.update(status="failed", last_error=str(exc))
                         save_ledger(output_dir, ledger)
 
+            final_st = entry.get("status")
+            if final_st == "restored":
+                session_restored.append(track_label)
+            elif not apply_writes and final_st in ("ready", "copy_ready"):
+                session_ready.append(track_label)
+            elif final_st not in ("ignored", "available_again"):
+                session_failed.append(track_label)
+            _emit_progress(cur_idx, cur_total, track_label, "✅ Готово" if final_st == "restored" else "Обработан")
+
         save_ledger(output_dir, ledger)
 
         # Also write queue.json summary for compatibility and quick inspection.
@@ -1964,6 +2056,10 @@ def run_restore_pipeline(
             "library": str(library_dir),
             "apply_writes": apply_writes,
             "upgraded": upgraded_ids,
+            "session_restored": session_restored,
+            "session_ready": session_ready,
+            "session_failed": session_failed,
+            "cooldown_skipped": cooldown_skipped,
             "counts": dict(Counter(item.get("status", "unknown") for item in items_list)),
             "items": items_list,
         }
@@ -2092,7 +2188,7 @@ def build_dry_run_summary(
     """Preview what auto-restore would write without modifying the Yandex Music account."""
     uid = str(state.get("account_uid") or "")
     active_ledger = ledger if ledger is not None else (load_ledger(output_dir, uid) if uid else {"tracks": {}})
-    losses = _latest_loss_events(state, include_existing_unavailable=include_existing_unavailable)
+    losses = _latest_loss_events(state, include_existing_unavailable=include_existing_unavailable, ledger=active_ledger)
     manual_sources = load_manual_sources(Path(library_dir))
     ledger_tracks = active_ledger.get("tracks") or {}
 

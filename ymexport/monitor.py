@@ -187,25 +187,39 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None):
     return render_report(state, problems, restore_ledger=restore_ledger, scheduler_status=scheduler_status)
 
 
-def run(api, output, notify=print, reports=None):
+def run(api, output, notify=print, reports=None, *, progress_cb=None):
     from .__main__ import locked
     output = Path(output)
     is_default_output = output.resolve() == MONITORING_DIR.resolve()
     report_dir = Path(reports) if reports is not None else (REPORTS_DIR if is_default_output else output)
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     report_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def _wrapped_notify(msg: str) -> None:
+        notify(msg)
+        if progress_cb is not None:
+            try:
+                progress_cb({"kind": "monitor", "stage": str(msg)})
+            except Exception:
+                pass
+
     with locked(output):
         state_path = output / 'state.json'
         state = read_json(state_path) if state_path.exists() else None
         library = Exporter(
             api,
             MemorySnapshot(api.token),
-            notify=notify,
+            notify=_wrapped_notify,
             fast_monitor=True,
             known_tracks=(state or {}).get('tracks'),
             known_collections=(state or {}).get('collections'),
             read_workers=4,
         ).run()
+        if progress_cb is not None:
+            try:
+                progress_cb({"kind": "monitor", "stage": "🧾 Сравниваю изменения и обновляю каталог…"})
+            except Exception:
+                pass
         try:
             next_state = merge_library(state, library, api)
         except ApiError:
@@ -239,7 +253,7 @@ def run(api, output, notify=print, reports=None):
         return summary
 
 
-def main(argv=None):
+def main(argv=None, *, progress_cb=None):
     from .platform_utils import safe_umask
 
     parser = argparse.ArgumentParser(description='Обновить постоянный каталог Яндекс Музыки, не меняя аккаунт.')
@@ -250,7 +264,7 @@ def main(argv=None):
     try:
         token = read_yandex_token(TOKEN_FILE)
         api = Yandex(token)
-        scan_summary = run(api, args.output)
+        scan_summary = run(api, args.output, progress_cb=progress_cb)
         print(json.dumps(scan_summary, ensure_ascii=False, indent=2))
     except LockBusyError as exc:
         logger.info('Мониторинг пропущен: %s', exc)
@@ -311,6 +325,7 @@ def main(argv=None):
                 retry_not_found_days=int(config.get('retry_not_found_days', 3)),
                 cleanup_after_restore=bool(config.get('cleanup_after_restore', True)),
                 upgrade_ugc_to_yandex_catalog=bool(config.get('upgrade_ugc_to_yandex_catalog', True)),
+                progress_cb=progress_cb,
             )
             ledger = load_ledger(OUTPUT, state_data['account_uid'])
             try:

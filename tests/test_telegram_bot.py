@@ -234,6 +234,39 @@ class TelegramBotTests(unittest.TestCase):
             ctrl.handle_callback({"id": "old", "message": {"chat": {"id": 555}, "message_id": 42}, "data": "legacy:unknown_btn"})
             self.assertIn("устарела", api.answers[-1][1])
 
+            # Live progress callback updates the SAME message with progress bar and stage.
+            def restore_with_progress(tid=None, *, progress_cb=None, **kw):
+                progress_cb({
+                    "kind": "restore",
+                    "index": 1,
+                    "total": 2,
+                    "track": "Private Caller – You",
+                    "stage": "🌐 Ищу на SoundCloud, YouTube и Bandcamp…",
+                    "restored": [],
+                    "ready": [],
+                    "failed": [],
+                })
+                progress_cb({
+                    "kind": "restore",
+                    "index": 2,
+                    "total": 2,
+                    "track": "Вирус – Ты меня не ищи",
+                    "stage": "✅ Готово",
+                    "restored": ["Private Caller – You", "Вирус – Ты меня не ищи"],
+                    "ready": [],
+                    "failed": [],
+                })
+                return True, "✅ Восстановлено: 2"
+
+            ctrl.wait_background = True
+            ctrl.restore_runner = restore_with_progress
+            before_edits = len(api.edited)
+            ctrl.handle_callback({"id": "r1", "message": {"chat": {"id": 555}, "message_id": 42}, "data": "act:restore"})
+            new_edits = [txt for _, mid, txt, _ in api.edited[before_edits:] if mid == 42]
+            self.assertTrue(any("Трек 1 из 2" in txt and "Private Caller – You" in txt for txt in new_edits))
+            self.assertTrue(any("<code>▓▓▓▓▓▓▓▓▓▓</code> 100%" in txt for txt in new_edits))
+            self.assertIn("Восстановлено: 2", new_edits[-1])
+
     def test_telegram_api_handles_not_modified_and_loop_exits_on_401_and_409(self):
         api = TelegramApi("tok")
         err_400 = urllib.error.HTTPError(

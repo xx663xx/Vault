@@ -347,6 +347,53 @@ class ImprovementsTests(unittest.TestCase):
         self.assertIsNotNone(s_remix)
         self.assertEqual(s_remix["match_mode"], "no_duration")
 
+    def test_queue_retry_processes_previously_unavailable_tracks_already_in_ledger_and_emits_progress(self):
+        client = FakeYandexWriteClient()
+        client.probe_responses["777"] = [{"id": "777", "available": False, "error": "no-rights"}]
+        client.tracks["888"] = {"id": "888", "available": True, "title": "Song", "artists": [{"name": "Band"}]}
+        client.search_results = [{
+            "id": "888", "available": True, "title": "Song",
+            "artists": [{"name": "Band"}], "albums": [{"id": 12, "title": "Alb"}], "durationMs": 180000,
+        }]
+        state = {
+            "updated_at": "2026-12-26T10:00:00+00:00",
+            "account_uid": "42",
+            "collections": [{"id": "likes", "title": "Мне нравится"}],
+            "tracks": {
+                "777": {
+                    "status": "unavailable",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
+                    "metadata": {"title": "Song", "artists": ["Band"], "album": "", "duration_ms": None},
+                }
+            },
+            "events": [],
+        }
+        progress_events = []
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            # Pre-existing gray track already sits in ledger with status=metadata_incomplete (like user's 10 stuck tracks).
+            save_ledger(out, {
+                "schema": 1,
+                "account_uid": "42",
+                "tracks": {"777": {"source_track_id": "777", "title": "Song", "artist": "Band", "status": "metadata_incomplete"}},
+                "test_runs": {},
+            })
+            report = run_restore_pipeline(
+                state,
+                root / "lib",
+                out,
+                client,
+                apply_writes=True,
+                allow_external=False,
+                notify=lambda *_: None,
+                progress_cb=progress_events.append,
+            )
+            self.assertEqual(report["counts"], {"restored": 1})
+            self.assertEqual(report["session_restored"], ["Band – Song"])
+            self.assertTrue(any(ev.get("index") == 1 and ev.get("total") == 1 for ev in progress_events))
+
 
 if __name__ == "__main__":
     unittest.main()
