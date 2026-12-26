@@ -76,17 +76,26 @@ def _settings_menu() -> None:
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 h, m = max(0, min(23, int(parts[0]))), max(0, min(59, int(parts[1])))
                 save_restore_config({**cfg, "schedule_hour": h, "schedule_minute": m})
-                print(f"Сохранено: {h:02d}:{m:02d}. Если используешь автозапуск ОС, обнови расписание в пункте 6.")
+                from .os_scheduler import sync_scheduler_if_installed
+                synced = sync_scheduler_if_installed()
+                print(f"Сохранено: {h:02d}:{m:02d}" + (" (расписание ОС обновлено)." if synced else "."))
             else:
                 print("Неверный формат времени.")
         elif choice == "3":
             for idx, (code, label) in enumerate(TIMEZONE_CHOICES):
                 print(f"  {idx}. {label}" + (f" ({code})" if code else ""))
             raw = input("Номер пояса или IANA-имя (Enter – отмена): ").strip()
+            updated_tz = False
             if raw.isdigit() and 0 <= int(raw) < len(TIMEZONE_CHOICES):
                 save_restore_config({**cfg, "timezone": TIMEZONE_CHOICES[int(raw)][0]})
+                updated_tz = True
             elif raw:
                 save_restore_config({**cfg, "timezone": raw})
+                updated_tz = True
+            if updated_tz:
+                from .os_scheduler import sync_scheduler_if_installed
+                if sync_scheduler_if_installed():
+                    print("Расписание ОС обновлено под новый часовой пояс.")
         elif choice == "4":
             save_restore_config({**cfg, "upgrade_ugc_to_yandex_catalog": not bool(cfg.get("upgrade_ugc_to_yandex_catalog", True))})
         elif choice == "5":

@@ -137,7 +137,8 @@ class Http:
                 raise ApiError("Сервер вернул некорректный JSON.") from None
 
 
-def device_login(http, notify=print, open_browser=True, clock=time.monotonic):
+def start_device_login(http) -> dict:
+    """Request a Yandex OAuth device code and validate the verification URL."""
     code = http.json(OAUTH + "/device/code", {
         "client_id": CLIENT_ID, "device_id": secrets.token_hex(8), "device_name": "Local Music Export",
     }, oauth=True)
@@ -147,12 +148,13 @@ def device_login(http, notify=print, open_browser=True, clock=time.monotonic):
     verify = urllib.parse.urlsplit(code["verification_url"])
     if verify.scheme != "https" or verify.hostname not in ("ya.ru", "yandex.ru", "passport.yandex.ru", "oauth.yandex.ru"):
         raise ApiError("Яндекс вернул неожиданный адрес подтверждения входа.")
-    notify(f"Открой {code['verification_url']} и введи код {code['user_code']}.")
-    notify("Подтверди вход в нужный аккаунт Яндекса. Токен вводить в чат не нужно.")
-    if open_browser:
-        webbrowser.open(code["verification_url"])
-    deadline = clock() + min(float(code["expires_in"]), 1800)
-    interval = max(2, float(code.get("interval", 5)))
+    return code
+
+
+def poll_device_login(http, code: dict, *, clock=time.monotonic, max_wait: float = 1800.0) -> str:
+    """Poll Yandex OAuth token endpoint until the user confirms the device code."""
+    deadline = clock() + min(float(code["expires_in"]), float(max_wait))
+    interval = max(2.0, float(code.get("interval", 5)))
     while clock() < deadline:
         http.sleep(interval)
         result = http.json(OAUTH + "/token", {
@@ -167,6 +169,15 @@ def device_login(http, notify=print, open_browser=True, clock=time.monotonic):
         elif error != "authorization_pending":
             raise ApiError("Вход отклонен или код истек. Запусти вход повторно.")
     raise ApiError("Время подтверждения входа истекло.")
+
+
+def device_login(http, notify=print, open_browser=True, clock=time.monotonic):
+    code = start_device_login(http)
+    notify(f"Открой {code['verification_url']} и введи код {code['user_code']}.")
+    notify("Подтверди вход в нужный аккаунт Яндекса. Токен вводить в чат не нужно.")
+    if open_browser:
+        webbrowser.open(code["verification_url"])
+    return poll_device_login(http, code, clock=clock)
 
 
 class Yandex:

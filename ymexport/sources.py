@@ -878,6 +878,6 @@ def select_best_external_audio(
     ]
     winner_meta = {**winner_meta, "audio_quality": {**winner_quality, "candidates_compared": len(evaluated)}}
     if not winner_quality["acceptable"]:
-        shutil.rmtree(winner_path.parent, ignore_errors=True)
+        winner_meta["rejected_file"] = str(winner_path)
         return None, winner_meta, summary, "; ".join(winner_quality.get("reject_reasons") or [])
     return winner_path, winner_meta, summary, ""

@@ -62,6 +62,7 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
         'yandex_catalog': 'Яндекс Музыка (другой ID)',
         'local_library': 'Локальный файл',
         'manual_url': 'Ручная ссылка',
+        'manual_file': 'Загружен вручную',
         'soundcloud': 'SoundCloud',
         'bandcamp': 'Bandcamp',
         'youtube': 'YouTube',
@@ -80,6 +81,7 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
         'missing_cover': ('unavailable', 'В очереди (нет обложки)'),
         'preparation_failed': ('unavailable', 'Ошибка подготовки MP3'),
         'failed': ('unavailable', 'Ошибка восстановления'),
+        'ignored': ('unknown', 'Пропущен вручную'),
         'pending': ('queued', 'В очереди'),
     }
 
@@ -170,7 +172,7 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
                     reason_text = 'Противоречивый ответ API Яндекса; восстановление отложено.'
                 if reason_text:
                     reason_html = '<div class="reason">' + esc(reason_text) + '</div>'
-            is_finished = (status == 'present') or bool(rest and rest.get('status') == 'restored')
+            is_finished = (status == 'present') or bool(rest and rest.get('status') in ('restored', 'ignored'))
             id_copy_inline = '' if is_finished else ('<div>' + copy_btn + '</div>')
             cells = ['<td>' + esc(title) + '</td>', '<td>' + esc(artists) + '</td>',
                      '<td>' + members(record['historical_memberships'], dest_map) + '</td>',

@@ -307,6 +307,7 @@ class InteractiveFeaturesTests(unittest.TestCase):
                 self.sent = []
                 self.edited = []
                 self.answers = []
+                self.audios = []
 
             def send_message(self, chat_id, text, reply_markup=None):
                 self.sent.append((str(chat_id), text, reply_markup))
@@ -320,6 +321,16 @@ class InteractiveFeaturesTests(unittest.TestCase):
                 self.answers.append((callback_id, text))
                 return True
 
+            def send_audio(self, chat_id, audio_path, **kwargs):
+                self.audios.append((str(chat_id), Path(audio_path), kwargs))
+                return True
+
+            def download_file(self, file_id, dest_dir, filename_stem, default_ext=".mp3"):
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                p = dest_dir / f"{filename_stem}{default_ext}"
+                p.write_bytes(b"ID3fake-audio-payload")
+                return p
+
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / "restore-config.json"
@@ -328,6 +339,7 @@ class InteractiveFeaturesTests(unittest.TestCase):
             lib_dir = root / "manual"
             tg_state = root / "tg-state.json"
             tok_path = root / "token.json"
+            sched_path = root / "sched.json"
             tok_path.write_text(json.dumps({"access_token": "tok"}), encoding="utf-8")
             state_path.write_text(json.dumps({
                 "account_uid": "42",
@@ -341,13 +353,16 @@ class InteractiveFeaturesTests(unittest.TestCase):
                 "events": [],
             }), encoding="utf-8")
 
+            sync_calls = []
             api = FakeTgApi()
             ctrl = TelegramBotController(
                 api, "555",
                 config_path=cfg_path, state_path=state_path, queue_dir=queue_dir,
                 library_dir=lib_dir, tg_state_path=tg_state, token_path=tok_path,
+                sched_status_path=sched_path,
                 update_runner=lambda: (True, "OK-UPDATE"),
                 restore_runner=lambda tid=None: (True, f"OK-RESTORE:{tid}"),
+                scheduler_sync_fn=lambda: sync_calls.append(True) or True,
             )
 
             # 1. Stranger chat_id is strictly ignored!
@@ -358,7 +373,7 @@ class InteractiveFeaturesTests(unittest.TestCase):
             self.assertEqual(api.sent, [])
             self.assertFalse(load_restore_config(cfg_path)["auto_restore_real_playlists"])
 
-            # 2. Owner taps /start -> receives inline menu, then toggles settings via inline callbacks.
+            # 2. Owner taps /start -> receives inline menu, toggles settings, and syncs OS scheduler!
             ctrl.process_updates([
                 {"update_id": 3, "message": {"chat": {"id": 555}, "text": "/start"}},
                 {"update_id": 4, "callback_query": {"id": "c1", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "set:toggle:auto_restore_real_playlists"}},
@@ -371,16 +386,22 @@ class InteractiveFeaturesTests(unittest.TestCase):
             self.assertEqual(cfg["schedule_hour"], 20)
             self.assertEqual(cfg["timezone"], "Europe/Moscow")
             self.assertEqual(cfg["youtube_cookies_browser"], "chrome")
+            self.assertEqual(len(sync_calls), 2)
             self.assertEqual(len(api.edited), 4)
 
-            # 3. Manual link via button pick + URL, and via reply to alert with "force"!
+            # 3. Manual link via button pick + URL, reply with "force", AND forwarded audio file!
             ctrl.process_updates([
                 {"update_id": 8, "callback_query": {"id": "c5", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "linkpick:12345"}},
                 {"update_id": 9, "message": {"chat": {"id": 555}, "text": "https://soundcloud.com/a/b"}},
                 {"update_id": 10, "message": {
                     "chat": {"id": 555},
                     "text": "https://youtu.be/xyz123 force",
-                    "reply_to_message": {"text": "• Artist – Song – не найден (ID 67890)"},
+                    "reply_to_message": {"text": "• Artist – Song (ID 67890)"},
+                }},
+                {"update_id": 11, "message": {
+                    "chat": {"id": 555},
+                    "audio": {"file_id": "file-abc", "file_name": "rare.mp3"},
+                    "caption": "ID 24680",
                 }},
             ])
             manual = load_manual_sources(lib_dir)
@@ -388,31 +409,97 @@ class InteractiveFeaturesTests(unittest.TestCase):
             self.assertFalse(manual["12345"]["skip_quality_check"])
             self.assertEqual(manual["67890"]["url"], "https://youtu.be/xyz123")
             self.assertTrue(manual["67890"]["skip_quality_check"])
+            self.assertTrue(Path(manual["24680"]["file"]).is_file())
+            self.assertTrue(manual["24680"]["skip_quality_check"])
 
-            # 4. Replaying old update_id <= 10 is ignored (idempotent offset).
+            # 4. Replaying old update_id <= 11 is ignored (idempotent offset).
             before_sent = len(api.sent)
-            ctrl.process_updates([{"update_id": 10, "message": {"chat": {"id": 555}, "text": "/start"}}])
+            ctrl.process_updates([{"update_id": 11, "message": {"chat": {"id": 555}, "text": "/start"}}])
             self.assertEqual(len(api.sent), before_sent)
 
             # 5. Previously unavailable tracks screen renders track 777 as inline button.
             ctrl.process_updates([
-                {"update_id": 11, "callback_query": {"id": "c6", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray:0"}},
+                {"update_id": 12, "callback_query": {"id": "c6", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray:0"}},
             ])
             last_text, last_kb = api.edited[-1][2], api.edited[-1][3]
             self.assertIn("Ранее пропавшие треки", last_text)
             callbacks = [btn["callback_data"] for row in last_kb["inline_keyboard"] for btn in row]
             self.assertIn("graypick:777", callbacks)
 
-            # 6. Home screen shows last-run summary without timezone suffix on schedule time.
+            # 6. Redesigned home screen is concise (no track count clutter, shows human status & next time).
             (root / "last-run.json").write_text(json.dumps({
                 "updated_at": "2026-12-26T09:03:15+00:00",
                 "counts": {"present": 2917, "unavailable": 30},
-                "new_events": 0,
+                "new_events": 1,
             }), encoding="utf-8")
             home_text, _ = ctrl.render_home()
-            self.assertIn("2 917", home_text)
-            self.assertIn("Расписание: <b>20:00</b>", home_text)
-            self.assertNotIn("Восстановлено:", home_text)
+            self.assertIn("Все треки на месте", home_text)
+            self.assertIn("следующая в <b>20:00</b>", home_text)
+            self.assertNotIn("2 917", home_text)
+            self.assertNotIn("Новых изменений", home_text)
+
+            # 7. Preview audition, approval, ignore/unignore, and history screen.
+            preview_mp3 = queue_dir / "previews" / "333.mp3"
+            preview_mp3.parent.mkdir(parents=True, exist_ok=True)
+            preview_mp3.write_bytes(b"ID3preview")
+            (queue_dir / "restore-state.json").write_text(json.dumps({
+                "schema": 1,
+                "account_uid": "42",
+                "tracks": {
+                    "333": {
+                        "source_track_id": "333",
+                        "artist": "DJ",
+                        "title": "Rare Cut",
+                        "status": "low_audio_quality",
+                        "preview_file": str(preview_mp3),
+                        "audio_quality": {"quality_score": 41.0},
+                        "last_error": "низкое качество",
+                    },
+                    "444": {
+                        "source_track_id": "444",
+                        "artist": "Band",
+                        "title": "Back Again",
+                        "status": "restored",
+                        "source_origin": "soundcloud",
+                        "restored_at": "2026-12-26T09:00:00+00:00",
+                    },
+                },
+            }), encoding="utf-8")
+            ctrl.process_updates([
+                {"update_id": 13, "callback_query": {"id": "c7", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "send_preview:333"}},
+                {"update_id": 14, "callback_query": {"id": "c8", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "approve_preview:333"}},
+                {"update_id": 15, "callback_query": {"id": "c9", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "ignore:333"}},
+                {"update_id": 16, "callback_query": {"id": "c10", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "menu:history"}},
+            ])
+            self.assertEqual(len(api.audios), 1)
+            self.assertEqual(load_manual_sources(lib_dir)["333"]["file"], str(preview_mp3.resolve()))
+            self.assertEqual(json.loads((queue_dir / "restore-state.json").read_text(encoding="utf-8"))["tracks"]["333"]["status"], "ignored")
+            self.assertIn("Band – Back Again", api.edited[-1][2])
+
+            # 8. Yandex login right from Telegram sends clickable URL button and updates token!
+            done_evt = __import__("threading").Event()
+
+            def fake_poll(code):
+                return "new-yandex-oauth-token"
+
+            ctrl_login = TelegramBotController(
+                api, "555",
+                config_path=cfg_path, state_path=state_path, queue_dir=queue_dir,
+                library_dir=lib_dir, tg_state_path=tg_state, token_path=tok_path,
+                sched_status_path=sched_path,
+                login_starter=lambda: {"device_code": "dc", "user_code": "ABCD-1234", "verification_url": "https://ya.ru/device", "expires_in": 300},
+                login_poller=fake_poll,
+            )
+            with patch("ymexport.telegram_bot.Yandex.result", return_value={"account": {"uid": 42, "login": "tester"}}):
+                ctrl_login.handle_callback({"id": "c11", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "act:yandex_login"})
+                # Wait briefly for daemon thread to finish saving token.
+                for _ in range(30):
+                    if json.loads(tok_path.read_text(encoding="utf-8")).get("access_token") == "new-yandex-oauth-token":
+                        done_evt.set()
+                        break
+                    __import__("time").sleep(0.05)
+            self.assertTrue(done_evt.is_set())
+            self.assertTrue(any("ABCD-1234" in text for _, text, _ in api.sent))
 
     def test_poll_once_skips_cleanly_when_live_bot_holds_lock(self):
         from ymexport.platform_utils import file_lock
@@ -430,3 +517,57 @@ class InteractiveFeaturesTests(unittest.TestCase):
                         poll_once(config={"telegram_enabled": True}, creds_path=creds, tg_state_path=tg_state),
                         0,
                     )
+
+    def test_pipeline_skips_ignored_track_and_restores_manual_file(self):
+        try:
+            ffmpeg = media_tool("ffmpeg")
+            media_tool("ffprobe")
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+        client = FakeYandexWriteClient()
+        client.probe_responses["980"] = [{"id": "980", "available": False, "error": "no-rights"}]
+        client.probe_responses["981"] = [{"id": "981", "available": False, "error": "no-rights"}]
+        state = {
+            "updated_at": "2026-12-26T00:00:00+00:00",
+            "account_uid": "42",
+            "collections": [{"id": "likes", "title": "Мне нравится"}],
+            "tracks": {
+                "980": {"status": "unavailable", "metadata": {"title": "Ignored", "artists": ["A"], "album": "Alb", "duration_ms": 5000}},
+                "981": {"status": "unavailable", "metadata": {"title": "Manual", "artists": ["B"], "album": "Alb", "duration_ms": 5000}},
+            },
+            "events": [
+                {"track_id": "980", "kind": "platform_unavailable", "at": "2026-12-26T00:00:00+00:00",
+                 "previous_memberships": {"likes": {"title": "Мне нравится", "positions": [1]}}},
+                {"track_id": "981", "kind": "platform_unavailable", "at": "2026-12-26T00:00:00+00:00",
+                 "previous_memberships": {"likes": {"title": "Мне нравится", "positions": [2]}}},
+            ],
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "manual"
+            out = root / "queue"
+            lib.mkdir()
+            out.mkdir()
+            # Pre-mark 980 as ignored in ledger.
+            (out / "restore-state.json").write_text(json.dumps({
+                "schema": 1, "account_uid": "42",
+                "tracks": {"980": {"source_track_id": "980", "status": "ignored"}},
+                "test_runs": {},
+            }), encoding="utf-8")
+            # Bind a raw audio file (with wrong/empty tags) for 981 via manual-sources.json!
+            raw_mp3 = lib / "telegram_981.mp3"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-b:a", "192k", str(raw_mp3)],
+                check=True,
+            )
+            cover = root / "cover.jpg"
+            Image.new("RGB", (300, 300), (20, 40, 80)).save(cover, format="JPEG")
+            (lib / "manual-sources.json").write_text(json.dumps({
+                "981": {"file": str(raw_mp3), "skip_quality_check": True},
+            }), encoding="utf-8")
+
+            with patch("ymexport.pipeline.resolve_artwork", return_value=(cover, "itunes")):
+                report = run_restore_pipeline(state, lib, out, client, apply_writes=True, allow_external=False, notify=lambda *_: None)
+            self.assertEqual(report["counts"], {"ignored": 1, "restored": 1})
+            self.assertEqual(client.upload_calls, 1)

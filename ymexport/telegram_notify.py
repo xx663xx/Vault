@@ -159,21 +159,71 @@ def build_delta_message(ledger: dict, prev_state: dict) -> tuple[str | None, dic
     return "\n\n".join(sections), next_state
 
 
-def send_telegram_message(bot_token: str, chat_id: str, html_text: str) -> bool:
+def send_telegram_message(bot_token: str, chat_id: str, html_text: str, reply_markup: dict | None = None) -> bool:
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": html_text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": "true",
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
+    if reply_markup is not None:
+        body = json.dumps({
+            "chat_id": str(chat_id),
+            "text": html_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": reply_markup,
+        }, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST",
+        )
+    else:
+        payload = urllib.parse.urlencode({
+            "chat_id": chat_id,
+            "text": html_text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read(65536))
             return bool(isinstance(data, dict) and data.get("ok"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False
+
+
+def _newly_stuck_items(ledger: dict, prev_state: dict) -> list[tuple[str, dict]]:
+    prev_tracks = prev_state.get("tracks") or {}
+    next_tracks = _snapshot_tracks(ledger)
+    result = []
+    for tid, item in (ledger.get("tracks") or {}).items():
+        tid = str(tid)
+        cur = next_tracks[tid]
+        prev = prev_tracks.get(tid) or {}
+        if cur["status"] in QUEUE_ALERT_STATUSES:
+            if prev.get("status") != cur["status"] or prev.get("reason") != cur["reason"]:
+                result.append((tid, item))
+    return result
+
+
+def _stuck_alert_markup(stuck_items: list[tuple[str, dict]]) -> dict | None:
+    if not stuck_items:
+        return None
+    rows = []
+    if len(stuck_items) == 1:
+        tid, _ = stuck_items[0]
+        rows.append([
+            {"text": "🔗 Ссылка или файл", "callback_data": f"linkpick:{tid}"},
+            {"text": "🔁 Повторить", "callback_data": f"act:restore_one:{tid}"},
+        ])
+        rows.append([
+            {"text": "🙈 Не восстанавливать", "callback_data": f"ignore:{tid}"},
+        ])
+    else:
+        for tid, item in stuck_items[:3]:
+            label = _track_label(item)[:26]
+            rows.append([
+                {"text": f"🔗 {label}", "callback_data": f"linkpick:{tid}"},
+                {"text": "🙈 Пропустить", "callback_data": f"ignore:{tid}"},
+            ])
+        rows.append([{"text": "📋 Открыть список", "callback_data": "menu:queue"}])
+    return {"inline_keyboard": rows}
 
 
 def notify_restore_changes(
@@ -198,7 +248,37 @@ def notify_restore_changes(
         if prev_state.get("tracks") != next_state.get("tracks"):
             dump_json(state_path, next_state)
         return False
-    if sender(creds[0], creds[1], message):
+    stuck_items = _newly_stuck_items(ledger, prev_state)
+    markup = _stuck_alert_markup(stuck_items) if sender is send_telegram_message else None
+    sent = sender(creds[0], creds[1], message, markup) if markup is not None else sender(creds[0], creds[1], message)
+    if sent:
+        if sender is send_telegram_message:
+            from .telegram_bot import TelegramApi
+            api = TelegramApi(creds[0])
+            for tid, item in stuck_items[:3]:
+                preview = item.get("preview_file")
+                if item.get("status") == "low_audio_quality" and preview and Path(preview).is_file():
+                    q = item.get("audio_quality") or {}
+                    score = q.get("quality_score")
+                    caption = (
+                        f"<b>Предпрослушка:</b> {html.escape(_track_label(item))}\n"
+                        f"Оценка качества: {score}/100 (отсеян автоматически)."
+                    )
+                    preview_kb = {"inline_keyboard": [
+                        [{"text": "✅ Загрузить этот вариант", "callback_data": f"approve_preview:{tid}"}],
+                        [
+                            {"text": "🔗 Своя ссылка или файл", "callback_data": f"linkpick:{tid}"},
+                            {"text": "🙈 Не восстанавливать", "callback_data": f"ignore:{tid}"},
+                        ],
+                    ]}
+                    api.send_audio(
+                        creds[1],
+                        Path(preview),
+                        caption=caption,
+                        title=str(item.get("title") or tid),
+                        performer=str(item.get("artist") or ""),
+                        reply_markup=preview_kb,
+                    )
         next_state["last_sent_at"] = now()
         dump_json(state_path, next_state)
         return True
@@ -236,7 +316,11 @@ def notify_critical_error(
         except ValueError:
             pass
     text = f"<b>⚠️ Требуется внимание</b>\n{html.escape(message)}"
-    if sender(creds[0], creds[1], text):
+    markup = None
+    if kind == "token_expired" and sender is send_telegram_message:
+        markup = {"inline_keyboard": [[{"text": "🔑 Войти в Яндекс заново", "callback_data": "act:yandex_login"}]]}
+    sent = sender(creds[0], creds[1], text, markup) if markup is not None else sender(creds[0], creds[1], text)
+    if sent:
         alerts = dict(state.get("critical_alerts") or {})
         alerts[kind] = current.isoformat()
         state["critical_alerts"] = alerts

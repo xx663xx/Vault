@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
 
 
 def load_manual_sources(library_dir: Path) -> dict[str, dict]:
-    """Read optional manual-sources.json from data/manual-files."""
+    """Read optional manual-sources.json from data/manual-files (URLs or explicit local audio files)."""
     path = Path(library_dir) / "manual-sources.json"
     if not path.is_file():
         return {}
@@ -64,12 +64,14 @@ def load_manual_sources(library_dir: Path) -> dict[str, dict]:
         if isinstance(value, str):
             url = value.strip()
             if url.startswith(("https://", "http://")):
-                parsed[tid] = {"url": url, "cover_url": "", "skip_quality_check": False}
+                parsed[tid] = {"url": url, "file": "", "cover_url": "", "skip_quality_check": False}
         elif isinstance(value, dict):
             url = str(value.get("url") or "").strip()
-            if url.startswith(("https://", "http://")):
+            file_ref = str(value.get("file") or "").strip()
+            if url.startswith(("https://", "http://")) or file_ref:
                 parsed[tid] = {
-                    "url": url,
+                    "url": url if url.startswith(("https://", "http://")) else "",
+                    "file": file_ref,
                     "cover_url": str(value.get("cover_url") or "").strip(),
                     "skip_quality_check": bool(value.get("skip_quality_check", False)),
                 }
@@ -261,7 +263,8 @@ def acquire_copy_source(
     tol_ms = max(3500, int(tags["duration_ms"] * 0.02))
     can_reuse_cache = (
         not manual_entry
-        or (entry.get("source_origin") == "manual_url" and entry.get("source_url") == manual_entry["url"])
+        or (manual_entry.get("url") and entry.get("source_origin") == "manual_url" and entry.get("source_url") == manual_entry["url"])
+        or (manual_entry.get("file") and entry.get("source_origin") == "manual_file" and entry.get("source_url") == manual_entry["file"])
     )
     if mp3_path.is_file() and can_reuse_cache:
         try:
@@ -323,7 +326,44 @@ def acquire_copy_source(
             source_url = str(audio_path)
 
     match_mode = "exact"
-    if audio_path is None and manual_entry:
+    if audio_path is None and manual_entry and manual_entry.get("file"):
+        manual_file = Path(manual_entry["file"])
+        if not manual_file.is_absolute():
+            manual_file = Path(library_dir) / manual_file
+        if manual_file.is_file():
+            try:
+                file_info = probe(manual_file)
+                actual_dur_s = float(file_info["format"].get("duration") or 0)
+                if actual_dur_s < 5.0:
+                    raise ValueError("Аудиофайл слишком короткий или поврежден.")
+            except Exception as exc:
+                entry.update(status="source_not_found", last_error=f"Ручной аудиофайл не прочитался: {exc}")
+                return entry
+            from .audio_quality import analyze_audio_quality
+            q = analyze_audio_quality(manual_file)
+            entry["audio_quality"] = q
+            if not manual_entry["skip_quality_check"] and not q.get("acceptable", True):
+                reasons = ", ".join(q.get("reject_reasons") or []) or "низкое качество звука"
+                entry.update(
+                    status="low_audio_quality",
+                    preview_file=str(manual_file),
+                    last_error=f"Файл не прошел проверку качества ({q['quality_score']}/100, {reasons}).",
+                )
+                return entry
+            audio_path = manual_file
+            audio_info = file_info
+            source_origin = "manual_file"
+            source_url = manual_entry["file"]
+            custom_cover_url = manual_entry.get("cover_url") or ""
+            match_mode = "manual_url"
+            entry["match_mode"] = match_mode
+            entry["match_score"] = 1.0
+            entry["match_delta_s"] = round(abs(actual_dur_s - tags["duration_ms"] / 1000.0), 2)
+        else:
+            entry.update(status="source_not_found", last_error=f"Указанный ручной файл не найден: {manual_entry['file']}")
+            return entry
+
+    if audio_path is None and manual_entry and manual_entry.get("url"):
         manual_url = manual_entry["url"]
         low_url = manual_url.lower()
         platform_hint = (
@@ -353,10 +393,12 @@ def acquire_copy_source(
         q = analyze_audio_quality(dl_path)
         entry["audio_quality"] = q
         if not manual_entry["skip_quality_check"] and not q.get("acceptable", True):
+            preview_path = _save_preview_audio(dl_path, output_dir, track_id)
             shutil.rmtree(dl_dir, ignore_errors=True)
             reasons = ", ".join(q.get("reject_reasons") or []) or "низкое качество звука"
             entry.update(
                 status="low_audio_quality",
+                preview_file=str(preview_path) if preview_path else "",
                 last_error=(
                     f"Аудио по ручной ссылке не прошло проверку качества ({q['quality_score']}/100, {reasons}). "
                     'Можно добавить "skip_quality_check": true в manual-sources.json, если хочешь загрузить эту запись.'
@@ -395,8 +437,14 @@ def acquire_copy_source(
             if dl_meta and dl_meta.get("audio_quality"):
                 q = dl_meta["audio_quality"]
                 entry["audio_quality"] = q
+                # Keep a compact preview MP3 so user can listen in Telegram and decide whether to approve it.
+                rej = dl_meta.get("rejected_file")
+                rej_path = Path(rej) if rej and Path(rej).is_file() else None
+                preview_path = _save_preview_audio(rej_path, output_dir, track_id) if rej_path else None
+                shutil.rmtree(dl_dir, ignore_errors=True)
                 entry.update(
                     status="low_audio_quality",
+                    preview_file=str(preview_path) if preview_path else "",
                     last_error=(
                         f"Все найденные копии ({len(compared)}) не прошли проверку качества звука: "
                         f"{err_msg} (лучший результат {q['quality_score']}/100)."
@@ -656,8 +704,34 @@ def _file_signature(path: Path) -> str:
     return f"{st.st_size}:{int(st.st_mtime)}"
 
 
+def _save_preview_audio(source_path: Path, output_dir: Path, track_id: str) -> Path | None:
+    """Save a compact MP3 preview (<15 MB) of a rejected track so the user can audition it in Telegram."""
+    try:
+        from .restore import media_tool
+        from .platform_utils import hidden_subprocess_kwargs
+
+        previews_dir = Path(output_dir) / "previews"
+        previews_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(track_id))
+        target = previews_dir / f"{safe_id}.mp3"
+        subprocess.run(
+            [
+                media_tool("ffmpeg"), "-v", "error", "-nostdin", "-y",
+                "-i", str(source_path), "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+                str(target),
+            ],
+            capture_output=True, check=True, timeout=90, **hidden_subprocess_kwargs(),
+        )
+        if target.is_file() and target.stat().st_size <= 18 * 1024 * 1024:
+            return target
+        target.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
 def _cleanup_track_artifacts(output_dir: Path, entry: dict) -> None:
-    """Remove temporary downloaded audio and prepared MP3 once the track is confirmed restored."""
+    """Remove temporary downloaded audio, preview, and prepared MP3 once the track is confirmed restored."""
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", entry["source_track_id"])
     dl_dir = Path(output_dir) / "downloads" / safe_id
     if dl_dir.exists():
@@ -666,6 +740,10 @@ def _cleanup_track_artifacts(output_dir: Path, entry: dict) -> None:
     if prepared:
         Path(prepared).unlink(missing_ok=True)
         entry["prepared_file"] = ""
+    preview = entry.get("preview_file")
+    if preview:
+        Path(preview).unlink(missing_ok=True)
+        entry["preview_file"] = ""
     entry["cleaned_up_at"] = now()
 
 
@@ -1206,6 +1284,10 @@ def run_restore_pipeline(
 
             entry = build_track_entry(state, track_id, event, ledger["tracks"].get(track_id))
             ledger["tracks"][track_id] = entry
+
+            # Skip tracks explicitly ignored by the user unless they manually targeted this track_id.
+            if entry.get("status") == "ignored" and not only_track_id:
+                continue
 
             # If already completely restored and verified, ensure temporary files are cleaned and check official upgrade.
             if entry.get("status") == "restored" and entry.get("playback_verified"):

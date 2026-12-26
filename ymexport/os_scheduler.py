@@ -110,6 +110,27 @@ def uninstall_scheduler(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
     return True, "Для Linux удали строку ymexport.scheduler из crontab -e."
 
 
+def is_scheduler_installed() -> bool:
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist").is_file()
+    if IS_WINDOWS:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "if (Get-ScheduledTask -TaskName 'YandexMusicVault' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"],
+            capture_output=True, check=False,
+        )
+        return res.returncode == 0
+    return False
+
+
+def sync_scheduler_if_installed(project_root: Path = PROJECT_ROOT) -> bool:
+    """Re-register OS scheduler automatically after time/timezone change if it is already installed."""
+    if not is_scheduler_installed():
+        return False
+    ok, _ = install_scheduler(project_root)
+    return ok
+
+
 def install_telegram_bot_service(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
     """Install a lightweight background service so Telegram inline buttons respond 24/7."""
     if sys.platform == "darwin":
