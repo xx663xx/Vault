@@ -213,6 +213,103 @@ def deezer_artwork_url(source: dict) -> str:
     return best[1] if best else ""
 
 
+def enrich_missing_metadata(source: dict) -> dict:
+    """Recover missing duration_ms and album from iTunes/Deezer when Yandex stripped metadata from old gray tracks."""
+    from .sources import clean_remix_desc, clean_title_core, ext_version_flags, numbers_in
+
+    artists = split_artists_list(source.get("artists") or source.get("artist") or [])
+    title = str(source.get("title") or "").strip()
+    version = str(source.get("version") or "").strip()
+    album = str(source.get("album") or "").strip()
+    if not title or not artists:
+        return {}
+
+    stitle = clean_title_core(title, version, album=album)
+    snums = numbers_in(stitle)
+    sflags = ext_version_flags(title, version, album=album)
+    sremix = clean_remix_desc(title, version)
+    term = " ".join([*(artists[:2]), title]).strip()
+
+    candidates: list[tuple[float, dict]] = []
+
+    def _consider(cand_title: str, cand_artist_str: str, cand_album: str, cand_dur_ms: int, cand_cover: str, bonus: float = 0.0):
+        if not cand_title or not cand_dur_ms or not (40_000 <= cand_dur_ms <= 900_000):
+            return
+        ctitle = clean_title_core(cand_title)
+        if not ctitle or snums != numbers_in(ctitle):
+            return
+        cflags = ext_version_flags(cand_title)
+        if sflags != cflags:
+            return
+        cremix = clean_remix_desc(cand_title)
+        if bool(sremix) != bool(cremix) or (sremix and cremix and similarity(sremix, cremix) < 0.85):
+            return
+        t_sc = similarity(stitle, ctitle)
+        cand_artists = split_artists_list(cand_artist_str)
+        a_sc = artist_match_score(artists, cand_artists)
+        if t_sc < 0.92 or a_sc < 0.86:
+            return
+        # Avoid matching a collab track when source is a solo artist.
+        if len(artists) == 1 and len(cand_artists) > 1:
+            if not any(similarity(artists[0], ca) >= 0.92 for ca in cand_artists[:1]):
+                return
+        score = 0.50 * t_sc + 0.45 * a_sc + bonus
+        candidates.append((score, {
+            "duration_ms": int(cand_dur_ms),
+            "album": str(cand_album or "").strip(),
+            "artwork_url": str(cand_cover or "").strip(),
+        }))
+
+    # 1. iTunes
+    try:
+        url = "https://itunes.apple.com/search?" + urllib.parse.urlencode({"term": term, "entity": "song", "limit": 8})
+        for item in (_http_json(url).get("results") or []):
+            if not isinstance(item, dict):
+                continue
+            art = str(item.get("artworkUrl100") or "").replace("100x100bb", "1000x1000bb")
+            _consider(
+                str(item.get("trackName") or ""),
+                str(item.get("artistName") or ""),
+                str(item.get("collectionName") or ""),
+                int(item.get("trackTimeMillis") or 0),
+                art,
+                bonus=0.02,
+            )
+    except Exception as exc:
+        logger.debug("iTunes enrich failed for %s: %s", term, exc)
+
+    # 2. Deezer
+    try:
+        url = "https://api.deezer.com/search?" + urllib.parse.urlencode({"q": term, "limit": 8})
+        for item in (_http_json(url).get("data") or []):
+            if not isinstance(item, dict):
+                continue
+            alb = item.get("album") or {}
+            cover = alb.get("cover_xl") or alb.get("cover_big") or ""
+            _consider(
+                str(item.get("title") or ""),
+                str((item.get("artist") or {}).get("name") or ""),
+                str(alb.get("title") or ""),
+                int((item.get("duration") or 0) * 1000),
+                cover,
+                bonus=0.0,
+            )
+    except Exception as exc:
+        logger.debug("Deezer enrich failed for %s: %s", term, exc)
+
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    best_item = dict(candidates[0][1])
+    # If multiple high-scoring releases disagree on duration by >12s and we have no album to disambiguate,
+    # keep album/artwork but don't lock duration_ms so external search won't reject the right version.
+    top_score = candidates[0][0]
+    durs = [c[1]["duration_ms"] for c in candidates if c[0] >= top_score - 0.04]
+    if not album and durs and (max(durs) - min(durs)) > 12_000:
+        best_item.pop("duration_ms", None)
+    return best_item
+
+
 def resolve_artwork(
     source: dict,
     covers_dir: Path,

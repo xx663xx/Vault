@@ -297,6 +297,56 @@ class ImprovementsTests(unittest.TestCase):
                 self.assertEqual(probe_cached(f), {"format": {"duration": "3.0"}})
                 self.assertEqual(m_probe.call_count, 1)
 
+    def test_missing_duration_tracks_match_external_and_reject_short_preview_and_wrong_collab(self):
+        from ymexport.sources import score_external_candidate, score_yandex_candidate
+
+        src = {"track_id": "72620160", "title": "You", "artists": ["Private Caller"], "duration_ms": None}
+        full_sc = {
+            "id": "sc1", "title": "You", "uploader": "Private Caller",
+            "duration": 285.7, "webpage_url": "https://soundcloud.com/privatecaller-music/you",
+        }
+        preview_sc = {
+            "id": "sc2", "title": "Private Caller - You", "uploader": "HOOVERSOUND",
+            "duration": 61.5, "webpage_url": "https://soundcloud.com/hooversound/preview",
+        }
+        s_full = score_external_candidate(src, full_sc, "soundcloud")
+        s_prev = score_external_candidate(src, preview_sc, "soundcloud")
+        self.assertIsNotNone(s_full)
+        self.assertEqual(s_full["match_mode"], "no_duration")
+        if s_prev is not None:
+            self.assertGreater(s_full["score"], s_prev["score"])
+
+        # Without duration, solo artist 'Вирус' must NOT match collab ['DK', 'Вирус'] in Yandex catalog.
+        solo_src = {"track_id": "2304717", "title": "Ты меня не ищи", "artists": ["Вирус"], "duration_ms": None}
+        collab_cand = {
+            "id": "103141476", "available": True, "title": "Ты меня не ищи",
+            "artists": [{"name": "DK"}, {"name": "Вирус"}], "durationMs": 154600,
+        }
+        solo_cand = {
+            "id": "999999", "available": True, "title": "Ты меня не ищи",
+            "artists": [{"name": "Вирус"}], "durationMs": 292000,
+        }
+        self.assertIsNone(score_yandex_candidate(solo_src, collab_cand))
+        self.assertIsNotNone(score_yandex_candidate(solo_src, solo_cand))
+
+        # Trailing .mp3 and 'prod. by ... (Remix)' on SoundCloud still match the exact remix!
+        remix_src = {
+            "track_id": "134576109",
+            "title": "Он мой plug (Tamik & Ghettoflex Remix)",
+            "artists": ["ICEGERGERT", "TAMIK", "GHETTOFLEX"],
+            "duration_ms": None,
+        }
+        sc_remix = {
+            "id": "sc-r1",
+            "title": "ICEGERGERT - Он мой plug prod. by TAMIK , GHETTOFLEX (Remix).mp3",
+            "uploader": "Nikita",
+            "duration": 263.4,
+            "webpage_url": "https://soundcloud.com/nikita/plug-remix",
+        }
+        s_remix = score_external_candidate(remix_src, sc_remix, "soundcloud")
+        self.assertIsNotNone(s_remix)
+        self.assertEqual(s_remix["match_mode"], "no_duration")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Lock
 
 from .archive import now
-from .artwork import download_image, resolve_artwork
+from .artwork import download_image, enrich_missing_metadata, resolve_artwork
 from .exporter import base_id, is_upload, track_identity
 from .monitor import PROJECT, probe_track
 from .paths import CONFIG_FILE, YOUTUBE_COOKIES_FILE
@@ -342,6 +342,26 @@ def acquire_copy_source(
         "isrc": entry.get("isrc", ""),
     }
 
+    if not all(tags[k] for k in ("title", "artist")):
+        entry.update(status="metadata_incomplete", last_error="Недостаточно метаданных (нет названия или исполнителя).")
+        return entry
+
+    # Enrich missing duration_ms / album via iTunes/Deezer when Yandex stripped metadata from old gray tracks.
+    enriched_cover_url = ""
+    duration_was_enriched = False
+    if not tags.get("duration_ms") and allow_external:
+        enriched = enrich_missing_metadata(source_meta)
+        if enriched.get("duration_ms"):
+            tags["duration_ms"] = enriched["duration_ms"]
+            source_meta["duration_ms"] = enriched["duration_ms"]
+            entry["duration_ms"] = enriched["duration_ms"]
+            duration_was_enriched = True
+        if enriched.get("album") and not tags.get("album"):
+            tags["album"] = enriched["album"]
+            source_meta["album"] = enriched["album"]
+            entry["album"] = enriched["album"]
+        enriched_cover_url = enriched.get("artwork_url") or ""
+
     # 1. Try finding the exact version under another available ID in Yandex Music catalog.
     replacement = find_yandex_replacement(client, source_meta, probe_matches=probe_matches)
     if replacement:
@@ -358,16 +378,13 @@ def acquire_copy_source(
         )
         return entry
 
-    if not all(tags[k] for k in ("title", "artist", "duration_ms")):
-        entry.update(status="metadata_incomplete", last_error="Недостаточно метаданных для подбора аудиофайла.")
-        return entry
-
     # Reuse already prepared MP3 only if valid, matches tags, AND passes spectral quality check.
     manual_sources = load_manual_sources(library_dir)
     manual_entry = manual_sources.get(base_id(track_id))
     mp3_name = re.sub(r"[^A-Za-z0-9_-]", "_", track_id) + ".mp3"
     mp3_path = output_dir / mp3_name
-    tol_ms = max(3500, int(tags["duration_ms"] * 0.02))
+    dur_ms = tags.get("duration_ms") or 0
+    tol_ms = max(3500, int(dur_ms * 0.02)) if dur_ms else 4000
     can_reuse_cache = (
         not manual_entry
         or (manual_entry.get("url") and entry.get("source_origin") == "manual_url" and entry.get("source_url") == manual_entry["url"])
@@ -378,12 +395,12 @@ def acquire_copy_source(
             existing_info = probe(mp3_path)
             cache_tol = tol_ms
             cache_tags = dict(tags)
-            if entry.get("match_mode") in ("unmixed_full_version", "manual_url"):
+            if entry.get("match_mode") in ("unmixed_full_version", "manual_url", "no_duration") or not dur_ms:
                 actual_ms = float(existing_info["format"].get("duration") or 0) * 1000.0
-                if entry.get("match_mode") == "manual_url" and actual_ms >= 5000.0:
+                if (entry.get("match_mode") in ("manual_url", "no_duration") or not dur_ms) and actual_ms >= 5000.0:
                     cache_tags["duration_ms"] = actual_ms
                     cache_tol = 4000
-                elif tags["duration_ms"] * 0.85 <= actual_ms <= min(600000.0, tags["duration_ms"] * 2.5):
+                elif dur_ms and dur_ms * 0.85 <= actual_ms <= min(600000.0, dur_ms * 2.5):
                     cache_tags["duration_ms"] = actual_ms
                     cache_tol = 4000
             if cover_index(existing_info) is not None and matches(existing_info, cache_tags, duration_tolerance_ms=cache_tol):
@@ -468,7 +485,7 @@ def acquire_copy_source(
             match_mode = "manual_url"
             entry["match_mode"] = match_mode
             entry["match_score"] = 1.0
-            entry["match_delta_s"] = round(abs(actual_dur_s - tags["duration_ms"] / 1000.0), 2)
+            entry["match_delta_s"] = round(abs(actual_dur_s - dur_ms / 1000.0), 2) if dur_ms else 0.0
         else:
             entry.update(status="source_not_found", last_error=f"Указанный ручной файл не найден: {manual_entry['file']}")
             return entry
@@ -527,12 +544,19 @@ def acquire_copy_source(
         match_mode = "manual_url"
         entry["match_mode"] = match_mode
         entry["match_score"] = 1.0
-        entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - tags["duration_ms"] / 1000.0), 2)
+        entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - dur_ms / 1000.0), 2) if dur_ms else 0.0
 
     if audio_path is None and allow_external:
         notify(f"[{track_id}] Ищу на SoundCloud, YouTube и Bandcamp: {tags['artist']} - {tags['title']}...")
         search_net_errors: list[str] = []
         candidates = search_external_candidates(source_meta, error_sink=search_net_errors)
+        if not candidates and duration_was_enriched and not search_net_errors:
+            # If iTunes/Deezer duration came from an edit/alt cut, retry external search without duration lock.
+            relaxed_meta = {**source_meta, "duration_ms": None}
+            candidates = search_external_candidates(relaxed_meta, error_sink=search_net_errors)
+            if candidates:
+                tags["duration_ms"] = None
+                dur_ms = 0
         if not candidates and search_net_errors:
             entry.update(
                 status="network_error",
@@ -582,7 +606,7 @@ def acquire_copy_source(
         match_mode = dl_meta.get("match_mode") or "exact"
         entry["match_mode"] = match_mode
         entry["match_score"] = dl_meta.get("score")
-        entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - tags["duration_ms"] / 1000.0), 2)
+        entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - dur_ms / 1000.0), 2) if dur_ms else 0.0
         entry["audio_quality"] = dl_meta["audio_quality"]
         q = dl_meta["audio_quality"]
         mode_note = ", полная unmixed-версия" if match_mode == "unmixed_full_version" else ""
@@ -620,6 +644,12 @@ def acquire_copy_source(
         )
         if artwork_path:
             cover_source = "local_sidecar"
+    if artwork_path is None and enriched_cover_url:
+        try:
+            artwork_path = download_image(enriched_cover_url, output_dir / "covers", crop_square=False)
+            cover_source = "enriched_release"
+        except Exception:
+            artwork_path = None
     if artwork_path is None:
         artwork_path, cover_source = resolve_artwork(
             source_meta,
@@ -642,7 +672,7 @@ def acquire_copy_source(
     # 4. Prepare verified MP3 with exact Yandex tags and cover art.
     mp3_tags = dict(tags)
     mp3_tol = tol_ms
-    if match_mode in ("unmixed_full_version", "manual_url") and audio_info:
+    if (match_mode in ("unmixed_full_version", "manual_url", "no_duration") or not mp3_tags.get("duration_ms")) and audio_info:
         actual_ms = int(round(float(audio_info["format"].get("duration") or 0) * 1000))
         if actual_ms > 0:
             mp3_tags["duration_ms"] = actual_ms

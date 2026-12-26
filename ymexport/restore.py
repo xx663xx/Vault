@@ -99,7 +99,10 @@ def matches(source, tags, *, duration_tolerance_ms=2000):
     actual_isrc = actual.get('isrc', '')
     if expected_isrc and actual_isrc and text_key(actual_isrc) != text_key(expected_isrc):
         return False
-    return abs(float(source['format'].get('duration', 'inf')) * 1000 - tags['duration_ms']) <= duration_tolerance_ms
+    expected_dur = tags.get('duration_ms')
+    if expected_dur:
+        return abs(float(source['format'].get('duration', 'inf')) * 1000 - expected_dur) <= duration_tolerance_ms
+    return float(source['format'].get('duration', '0')) >= 5.0
 
 
 def matches_isrc(source, tags):

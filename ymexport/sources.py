@@ -36,7 +36,8 @@ NOISE_BRACKETS_RE = re.compile(
 )
 BARE_FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+(.+)$", re.I)
 PAREN_FEAT_RE = re.compile(r"[\[(]\s*(?:feat\.?|ft\.?|featuring)\s+([^\])]+)[\])]", re.I)
-BARE_PROD_RE = re.compile(r"\s+(?:prod\.?(?:\s+by)?)\s+.+$", re.I)
+BARE_PROD_RE = re.compile(r"\s+(?:prod\.?(?:\s+by)?)\s+[^(\[]+", re.I)
+AUDIO_EXT_RE = re.compile(r"\.(?:mp3|wav|flac|m4a|aac|ogg|opus)\s*$", re.I)
 PREFIX_NOISE_RE = re.compile(r"^\s*(?:premiere|exclusive|free\s+download)\s*:\s*", re.I)
 UPLOADER_NOISE_RE = re.compile(r"\s*(?:-\s*topic|\[official\]|\(official\)|\bofficial\b)\s*$", re.I)
 SEP_RE = re.compile(r"\s+[-–—|]\s+")
@@ -95,14 +96,15 @@ def extract_featured_artists(title: str) -> list[str]:
 
 
 def clean_external_title(raw: str, album: str = "") -> str:
-    text = strip_album_brackets(PREFIX_NOISE_RE.sub("", str(raw or "")).strip(), album)
+    text = AUDIO_EXT_RE.sub("", str(raw or "")).strip()
+    text = strip_album_brackets(PREFIX_NOISE_RE.sub("", text).strip(), album)
 
     def strip_noise(match: re.Match) -> str:
         frag = match.group(0)
         return frag if ext_version_flags(frag) else " "
 
     text = NOISE_BRACKETS_RE.sub(strip_noise, text)
-    text = BARE_PROD_RE.sub("", text)
+    text = BARE_PROD_RE.sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -214,22 +216,30 @@ def score_yandex_candidate(source: dict, candidate: dict, *, allow_unmixed_fallb
 
     orig_dur = source.get("duration_ms")
     cand_dur = candidate.get("durationMs")
-    if not isinstance(orig_dur, (int, float)) or not isinstance(cand_dur, (int, float)) or orig_dur <= 0:
+    if not isinstance(cand_dur, (int, float)) or cand_dur <= 0:
         return None
+    has_orig_dur = isinstance(orig_dur, (int, float)) and orig_dur > 0
     orig_album = source.get("album", "")
     sflags = ext_version_flags(source.get("title", ""), source.get("version", ""), album=orig_album)
     cflags = ext_version_flags(candidate.get("title", ""), candidate.get("version", ""), album=orig_album)
     is_mixed_source = "mixed" in sflags
 
-    delta_ms = abs(cand_dur - orig_dur)
-    max_delta_ms = max(2500.0, min(4000.0, orig_dur * 0.015))
-    match_mode = "exact"
-    if delta_ms > max_delta_ms:
-        if (allow_unmixed_fallback and is_mixed_source and "mixed" not in cflags
-                and orig_dur * 0.85 <= cand_dur <= min(600000.0, orig_dur * 2.5)):
-            match_mode = "unmixed_full_version"
-        else:
+    if has_orig_dur:
+        delta_ms = abs(cand_dur - orig_dur)
+        max_delta_ms = max(2500.0, min(4000.0, orig_dur * 0.015))
+        match_mode = "exact"
+        if delta_ms > max_delta_ms:
+            if (allow_unmixed_fallback and is_mixed_source and "mixed" not in cflags
+                    and orig_dur * 0.85 <= cand_dur <= min(600000.0, orig_dur * 2.5)):
+                match_mode = "unmixed_full_version"
+            else:
+                return None
+    else:
+        if not (45_000 <= cand_dur <= 900_000):
             return None
+        delta_ms = 0.0
+        max_delta_ms = 4000.0
+        match_mode = "no_duration"
 
     orig_isrc = normalize(source.get("isrc", ""))
     cand_isrc = normalize(candidate.get("isrc", ""))
@@ -262,7 +272,13 @@ def score_yandex_candidate(source: dict, candidate: dict, *, allow_unmixed_fallb
     cand_artists = artist_names(candidate.get("artists"))
     a_score = artist_match_score(src_artists, cand_artists)
 
-    if not isrc_match and (title_score < 0.92 or a_score < 0.85):
+    if not has_orig_dur and not isrc_match:
+        if title_score < 0.94 or a_score < 0.90:
+            return None
+        # Without duration, prevent solo artist from matching an unrelated collab (e.g. 'DK, Вирус' for 'Вирус').
+        if cand_artists and any(max((similarity(ca, sa) for sa in src_artists), default=0.0) < 0.85 for ca in cand_artists):
+            return None
+    elif not isrc_match and (title_score < 0.92 or a_score < 0.85):
         return None
 
     albums = [a for a in (candidate.get("albums") or []) if isinstance(a, dict) and a.get("id")]
@@ -274,7 +290,10 @@ def score_yandex_candidate(source: dict, candidate: dict, *, allow_unmixed_fallb
             album_score = sc
             best_album = alb
 
-    dur_score = max(0.0, 1.0 - delta_ms / max_delta_ms) if match_mode == "exact" else 0.5
+    dur_score = (
+        max(0.0, 1.0 - delta_ms / max_delta_ms) if match_mode == "exact"
+        else (0.70 if match_mode == "no_duration" else 0.50)
+    )
     total = 0.40 * title_score + 0.35 * a_score + 0.15 * dur_score + 0.10 * album_score + (0.05 if isrc_match else 0.0)
     return {
         "track_id": cid,
@@ -343,32 +362,39 @@ def score_external_candidate(
     """Strictly verify whether a SoundCloud or YouTube entry matches the exact recording."""
     orig_dur_ms = source.get("duration_ms")
     cand_dur_s = entry.get("duration")
-    if not isinstance(orig_dur_ms, (int, float)) or orig_dur_ms <= 0:
-        return None
     if not isinstance(cand_dur_s, (int, float)) or cand_dur_s <= 0:
         return None
     if entry.get("is_live"):
         return None
 
-    orig_dur_s = orig_dur_ms / 1000.0
-    if orig_dur_s >= 60.0 and cand_dur_s <= 35.0:
-        return None
-
+    has_orig_dur = isinstance(orig_dur_ms, (int, float)) and orig_dur_ms > 0
     orig_album = str(source.get("album") or "")
     sflags = ext_version_flags(source.get("title", ""), source.get("version", ""), album=orig_album)
     is_mixed_source = "mixed" in sflags
 
-    delta_s = abs(cand_dur_s - orig_dur_s)
-    max_delta_s = max(3.5, min(6.0, orig_dur_s * 0.02))
-    match_mode = "exact"
-    if delta_s > max_delta_s:
-        if (allow_unmixed_fallback and is_mixed_source
-                and orig_dur_s * 0.85 <= cand_dur_s <= min(600.0, orig_dur_s * 2.5)):
-            match_mode = "unmixed_full_version"
-        else:
+    if has_orig_dur:
+        orig_dur_s = orig_dur_ms / 1000.0
+        if orig_dur_s >= 60.0 and cand_dur_s <= 35.0:
             return None
+        delta_s = abs(cand_dur_s - orig_dur_s)
+        max_delta_s = max(3.5, min(6.0, orig_dur_s * 0.02))
+        match_mode = "exact"
+        if delta_s > max_delta_s:
+            if (allow_unmixed_fallback and is_mixed_source
+                    and orig_dur_s * 0.85 <= cand_dur_s <= min(600.0, orig_dur_s * 2.5)):
+                match_mode = "unmixed_full_version"
+            else:
+                return None
+    else:
+        # Unknown original duration: reject short clips/previews (<55s) and long DJ sets/albums (>12min).
+        if not (55.0 <= cand_dur_s <= 720.0):
+            return None
+        delta_s = 0.0
+        max_delta_s = 6.0
+        match_mode = "no_duration"
 
-    raw_title = clean_external_title(entry.get("title") or "", album=orig_album)
+    raw_orig_title = str(entry.get("title") or "")
+    raw_title = clean_external_title(raw_orig_title, album=orig_album)
     if not raw_title:
         return None
     uploader_raw = entry.get("uploader") or entry.get("channel") or entry.get("artist") or ""
@@ -394,7 +420,9 @@ def score_external_candidate(
         interpretations.append((split_artists_list(parts[1]), parts[0]))
 
     best_match = None
-    full_context = f"{raw_title} {uploader_clean} {entry.get('artist', '')} {description} {tags_text} {extra_context}"
+    full_context = f"{raw_orig_title} {raw_title} {uploader_clean} {entry.get('artist', '')} {description} {tags_text} {extra_context}"
+    norm_full_ctx = normalize(full_context)
+    sr_remixer_words = [w for w in sr.split() if w not in ("remix", "ремикс", "bootleg", "mashup", "and") and len(w) >= 3]
     for cand_artists, cand_title in interpretations:
         ctitle = clean_title_core(cand_title, album=orig_album)
         if not ctitle:
@@ -410,26 +438,36 @@ def score_external_candidate(
                 continue
         cr = clean_remix_desc(cand_title)
         if sr and cr and similarity(sr, cr) < 0.85:
-            continue
+            # Allow generic "(Remix)" when all remixer names appear in raw title/prod/description context.
+            if not (cr in ("remix", "ремикс") and sr_remixer_words and all(w in norm_full_ctx for w in sr_remixer_words)):
+                continue
         if bool(sr) != bool(cr):
             continue
 
         t_score = similarity(stitle, ctitle)
         a_score = artist_match_score(src_artists, cand_artists, fallback_text=full_context)
-        if a_score < 0.82 and feat_artists:
+        if a_score < 0.82 and feat_artists and has_orig_dur:
             feat_score = artist_match_score(feat_artists, cand_artists, fallback_text=full_context)
             if feat_score >= 0.92 and delta_s <= 1.2:
                 a_score = max(a_score, 0.85)
-        if t_score < 0.88 or a_score < 0.82:
+        min_t = 0.92 if not has_orig_dur else 0.88
+        min_a = 0.88 if not has_orig_dur else 0.82
+        if t_score < min_t or a_score < min_a:
             continue
 
-        dur_score = max(0.0, 1.0 - delta_s / max_delta_s) if match_mode == "exact" else 0.55
+        if match_mode == "exact":
+            dur_score = max(0.0, 1.0 - delta_s / max_delta_s)
+        elif match_mode == "no_duration":
+            # Penalize short ~60s clips so full-length versions always win when duration is unknown.
+            dur_score = 0.35 if cand_dur_s < 85.0 else 0.72
+        else:
+            dur_score = 0.55
         quality_bonus = 0.07 if platform == "bandcamp" else (
             0.06 if (platform == "youtube" and auto_generated) else (
                 0.05 if platform == "soundcloud" else 0.0
             )
         )
-        mode_penalty = 0.0 if match_mode == "exact" else -0.15
+        mode_penalty = 0.0 if match_mode in ("exact", "no_duration") else -0.15
         score = 0.44 * t_score + 0.34 * a_score + 0.22 * dur_score + quality_bonus + mode_penalty
         if best_match is None or score > best_match["score"]:
             best_match = {
@@ -740,6 +778,9 @@ def download_external_audio(candidate: dict, download_dir: Path, expected_durati
     expected_s = float(expected_duration_ms or 0) / 1000.0
     if candidate.get("match_mode") == "manual_url":
         valid_dur = 5.0 <= actual_dur_s <= 1800.0
+    elif candidate.get("match_mode") == "no_duration" or expected_s <= 0:
+        cand_s = float(candidate.get("duration_s") or 0)
+        valid_dur = (30.0 <= actual_dur_s <= 900.0) and (cand_s <= 0 or abs(actual_dur_s - cand_s) <= 10.0)
     elif candidate.get("match_mode") == "unmixed_full_version":
         valid_dur = expected_s * 0.85 <= actual_dur_s <= min(600.0, expected_s * 2.5)
     else:
@@ -851,10 +892,14 @@ def select_best_external_audio(
             shutil.rmtree(cand_dir, ignore_errors=True)
             continue
 
+        dur_penalty = (
+            0.5 * abs(dl_meta["actual_duration_s"] - expected_duration_ms / 1000.0)
+            if expected_duration_ms else 0.0
+        )
         rank_score = (
             quality["quality_score"]
             + 4.0 * float(cand.get("score") or 0.0)
-            - 0.5 * abs(dl_meta["actual_duration_s"] - expected_duration_ms / 1000.0)
+            - dur_penalty
         )
         evaluated.append((audio_path, dl_meta, quality, rank_score))
         notify(
