@@ -285,6 +285,12 @@ def main(argv=None) -> int:
     parser.add_argument("--setup", action="store_true", help="Подключить бота по токену и открыть меню настроек")
     parser.add_argument("--bot", "--listen", dest="bot", action="store_true",
                         help="Запустить интерактивный режим бота с inline-кнопками")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Не присылать приветственное меню при старте --bot (для фоновой службы)")
+    parser.add_argument("--install-service", action="store_true",
+                        help="Запустить Telegram-бота в фоне и добавить в автозапуск ОС")
+    parser.add_argument("--uninstall-service", action="store_true",
+                        help="Остановить фонового Telegram-бота и убрать из автозапуска ОС")
     parser.add_argument("--poll", action="store_true",
                         help="Разово обработать новые команды, нажатия кнопок и ссылки из Telegram")
     parser.add_argument("--token", help="Токен бота от @BotFather")
@@ -299,13 +305,25 @@ def main(argv=None) -> int:
         print("Telegram-уведомления отключены.", json.dumps(cfg, ensure_ascii=False))
         return 0
 
+    if args.install_service:
+        from .os_scheduler import install_telegram_bot_service
+        ok, msg = install_telegram_bot_service()
+        print(msg)
+        return 0 if ok else 1
+
+    if args.uninstall_service:
+        from .os_scheduler import uninstall_telegram_bot_service
+        ok, msg = uninstall_telegram_bot_service()
+        print(msg)
+        return 0 if ok else 1
+
     if args.poll:
         count = poll_once()
         print(f"Обработано событий Telegram: {count}.")
         return 0
 
     if args.bot:
-        return run_bot_loop()
+        return run_bot_loop(send_welcome=not args.quiet)
 
     if args.test:
         cfg = load_restore_config()

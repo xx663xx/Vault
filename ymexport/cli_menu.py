@@ -114,9 +114,11 @@ def _telegram_menu() -> None:
         print("\n--- Telegram-бот ---")
         print(f"Статус: {'подключен' if has_creds else 'не настроен'} | Уведомления: {_on_off(bool(cfg.get('telegram_enabled')))}")
         print("1. Подключить бота (вставить токен от @BotFather)")
-        print("2. Запустить интерактивный режим бота (настройка и управление кнопками в Telegram)")
-        print("3. Отправить главное меню с кнопками в Telegram (тест)")
-        print("4. Разово проверить ответы и команды из Telegram")
+        print("2. Запустить бота в фоне постоянно (автозапуск ОС – кнопки работают всегда)")
+        print("3. Остановить и удалить фонового бота из автозапуска")
+        print("4. Запустить бота в этом окне терминала (до Ctrl+C)")
+        print("5. Отправить главное меню с кнопками в Telegram (тест)")
+        print("6. Разово проверить ответы и команды из Telegram")
         print("0. Назад")
         choice = input("Выбери пункт: ").strip()
         if choice == "0" or not choice:
@@ -124,10 +126,14 @@ def _telegram_menu() -> None:
         if choice == "1":
             tg_main(["--setup"])
         elif choice == "2":
-            tg_main(["--bot"])
+            tg_main(["--install-service"])
         elif choice == "3":
-            tg_main(["--test"])
+            tg_main(["--uninstall-service"])
         elif choice == "4":
+            tg_main(["--bot"])
+        elif choice == "5":
+            tg_main(["--test"])
+        elif choice == "6":
             tg_main(["--poll"])
 
 

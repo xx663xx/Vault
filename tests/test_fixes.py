@@ -402,3 +402,20 @@ class InteractiveFeaturesTests(unittest.TestCase):
             self.assertIn("Старые серые треки", last_text)
             callbacks = [btn["callback_data"] for row in last_kb["inline_keyboard"] for btn in row]
             self.assertIn("graypick:777", callbacks)
+
+    def test_poll_once_skips_cleanly_when_live_bot_holds_lock(self):
+        from ymexport.platform_utils import file_lock
+        from ymexport.telegram_bot import poll_once
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            creds = root / "tg.json"
+            creds.write_text(json.dumps({"bot_token": "tok", "chat_id": "555"}), encoding="utf-8")
+            tg_state = root / "tg-state.json"
+            with file_lock(root / ".telegram-bot.lock"):
+                with patch("ymexport.telegram_bot.TelegramApi.get_updates",
+                           side_effect=AssertionError("Must not poll while lock is held!")):
+                    self.assertEqual(
+                        poll_once(config={"telegram_enabled": True}, creds_path=creds, tg_state_path=tg_state),
+                        0,
+                    )

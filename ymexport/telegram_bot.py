@@ -665,28 +665,35 @@ def poll_once(
 ) -> int:
     """Process any pending Telegram bot button taps or manual-link messages without staying resident."""
     from .pipeline import load_restore_config
+    from .platform_utils import file_lock
     from .telegram_notify import load_credentials
 
     cfg = config if config is not None else load_restore_config(config_path)
     creds = load_credentials(creds_path, cfg)
     if not creds:
         return 0
-    api = TelegramApi(creds[0])
-    st = _read_json(tg_state_path)
-    offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
-    updates = api.get_updates(offset=offset, timeout=0)
-    if not updates:
+    lock_path = Path(tg_state_path).parent / ".telegram-bot.lock"
+    try:
+        with file_lock(lock_path):
+            api = TelegramApi(creds[0])
+            st = _read_json(tg_state_path)
+            offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
+            updates = api.get_updates(offset=offset, timeout=0)
+            if not updates:
+                return 0
+            ctrl = TelegramBotController(
+                api,
+                creds[1],
+                config_path=config_path,
+                state_path=state_path,
+                queue_dir=queue_dir,
+                library_dir=library_dir,
+                tg_state_path=tg_state_path,
+            )
+            return ctrl.process_updates(updates)
+    except BlockingIOError:
+        # Live bot daemon is already polling Telegram; skip to avoid HTTP 409 getUpdates conflict.
         return 0
-    ctrl = TelegramBotController(
-        api,
-        creds[1],
-        config_path=config_path,
-        state_path=state_path,
-        queue_dir=queue_dir,
-        library_dir=library_dir,
-        tg_state_path=tg_state_path,
-    )
-    return ctrl.process_updates(updates)
 
 
 def run_bot_loop(
@@ -701,6 +708,7 @@ def run_bot_loop(
 ) -> int:
     """Run interactive long-polling Telegram bot with inline buttons until Ctrl+C."""
     from .pipeline import load_restore_config
+    from .platform_utils import file_lock
     from .telegram_notify import load_credentials
 
     cfg = load_restore_config(config_path)
@@ -708,36 +716,42 @@ def run_bot_loop(
     if not creds:
         print("Сначала настрой Telegram-бота: python3 -m ymexport telegram --setup")
         return 1
-    api = TelegramApi(creds[0])
-    api.set_commands()
-    ctrl = TelegramBotController(
-        api,
-        creds[1],
-        config_path=config_path,
-        state_path=state_path,
-        queue_dir=queue_dir,
-        library_dir=library_dir,
-        tg_state_path=tg_state_path,
-    )
-    if send_welcome:
-        body, kb = ctrl.render_home()
-        api.send_message(creds[1], body, kb)
-    print("Интерактивный Telegram-бот запущен. Управляй настройками прямо кнопками в Telegram (Ctrl+C – выход).")
-    backoff = 2
+    lock_path = Path(tg_state_path).parent / ".telegram-bot.lock"
     try:
-        while True:
-            st = _read_json(tg_state_path)
-            offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
-            updates = api.get_updates(offset=offset, timeout=25)
-            if updates:
-                backoff = 2
-                ctrl.process_updates(updates)
-            else:
-                time.sleep(0.5)
-    except KeyboardInterrupt:
-        print("\nTelegram-бот остановлен.")
+        with file_lock(lock_path):
+            api = TelegramApi(creds[0])
+            api.set_commands()
+            ctrl = TelegramBotController(
+                api,
+                creds[1],
+                config_path=config_path,
+                state_path=state_path,
+                queue_dir=queue_dir,
+                library_dir=library_dir,
+                tg_state_path=tg_state_path,
+            )
+            if send_welcome:
+                body, kb = ctrl.render_home()
+                api.send_message(creds[1], body, kb)
+            print("Интерактивный Telegram-бот запущен. Управляй настройками прямо кнопками в Telegram (Ctrl+C – выход).")
+            backoff = 2
+            while True:
+                try:
+                    st = _read_json(tg_state_path)
+                    offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
+                    updates = api.get_updates(offset=offset, timeout=25)
+                    if updates:
+                        backoff = 2
+                        ctrl.process_updates(updates)
+                    else:
+                        time.sleep(0.5)
+                except KeyboardInterrupt:
+                    print("\nTelegram-бот остановлен.")
+                    return 0
+                except Exception as exc:
+                    print(f"Ошибка цикла бота (повтор через {backoff} с): {exc}", flush=True)
+                    time.sleep(backoff)
+                    backoff = min(30, backoff * 2)
+    except BlockingIOError:
+        print("Telegram-бот уже запущен в другом процессе.")
         return 0
-    except Exception as exc:
-        print(f"Ошибка цикла бота: {exc}")
-        time.sleep(backoff)
-        return 1

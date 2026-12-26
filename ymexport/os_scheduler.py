@@ -12,6 +12,7 @@ from .pipeline import load_restore_config
 from .platform_utils import IS_WINDOWS
 
 MACOS_LABEL = "com.ymvault.monitor"
+MACOS_BOT_LABEL = "com.ymvault.telegram-bot"
 LEGACY_MACOS_LABEL = "ru.local.yandex-music-monitor"
 
 
@@ -107,3 +108,78 @@ def uninstall_scheduler(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
         return res.returncode == 0, "Задача Windows удалена." if res.returncode == 0 else "Ошибка удаления задачи Windows."
 
     return True, "Для Linux удали строку ymexport.scheduler из crontab -e."
+
+
+def install_telegram_bot_service(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
+    """Install a lightweight background service so Telegram inline buttons respond 24/7."""
+    if sys.platform == "darwin":
+        py_exe = _preferred_python(project_root)
+        agents_dir = Path.home() / "Library" / "LaunchAgents"
+        log_dir = Path.home() / "Library" / "Logs" / "YandexMusicVault"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = agents_dir / f"{MACOS_BOT_LABEL}.plist"
+        payload = {
+            "Label": MACOS_BOT_LABEL,
+            "ProgramArguments": [py_exe, "-u", "-m", "ymexport.telegram_notify", "--bot", "--quiet"],
+            "WorkingDirectory": str(project_root),
+            "EnvironmentVariables": {
+                "PYTHONUTF8": "1",
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            },
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ThrottleInterval": 10,
+            "LowPriorityIO": True,
+            "Nice": 10,
+            "ProcessType": "Background",
+            "StandardOutPath": str(log_dir / "telegram-bot.log"),
+            "StandardErrorPath": str(log_dir / "telegram-bot-error.log"),
+        }
+        plist_path.write_bytes(plistlib.dumps(payload))
+        os.chmod(plist_path, 0o600)
+        uid = str(os.getuid())
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist_path)], check=False, capture_output=True)
+        res = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, text=True)
+        if res.returncode == 0:
+            return True, f"Фоновый Telegram-бот запущен и добавлен в автозапуск macOS ({MACOS_BOT_LABEL})."
+        return False, f"Не удалось запустить LaunchAgent бота: {(res.stderr or res.stdout).strip()}"
+
+    if IS_WINDOWS:
+        ps1 = project_root / "scripts" / "windows" / "install-bot-service.ps1"
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+            check=False,
+        )
+        return (
+            res.returncode == 0,
+            "Фоновый Telegram-бот запущен и добавлен в автозапуск Windows (YandexMusicVaultBot)."
+            if res.returncode == 0 else "Не удалось установить фоновый сервис Telegram-бота на Windows.",
+        )
+
+    py_exe = _preferred_python(project_root)
+    return True, (
+        "Для Linux запусти в systemd --user или screen/tmux:\n"
+        f"  cd {project_root} && {py_exe} -u -m ymexport telegram --bot --quiet"
+    )
+
+
+def uninstall_telegram_bot_service(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
+    if sys.platform == "darwin":
+        uid = str(os.getuid())
+        plist = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_BOT_LABEL}.plist"
+        if plist.is_file():
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist)], check=False, capture_output=True)
+            plist.unlink(missing_ok=True)
+            return True, f"Фоновый Telegram-бот остановлен и удален из автозапуска ({MACOS_BOT_LABEL})."
+        return True, "Фоновый сервис Telegram-бота не был установлен."
+
+    if IS_WINDOWS:
+        ps1 = project_root / "scripts" / "windows" / "uninstall-bot-service.ps1"
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+            check=False,
+        )
+        return res.returncode == 0, "Фоновый Telegram-бот удален из Windows." if res.returncode == 0 else "Ошибка удаления."
+
+    return True, "Останови запущенный процесс ymexport telegram --bot."
