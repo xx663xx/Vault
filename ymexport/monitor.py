@@ -253,7 +253,7 @@ def main(argv=None):
         if not TOKEN_FILE.exists():
             raise ApiError(
                 'Сначала выполни вход в Яндекс Музыку: python3 -m ymexport login '
-                '(или запусти scripts/macos/login.command / scripts/windows/login.cmd).'
+                '(или открой Vault.command / Vault.cmd).'
             )
         token = json.loads(TOKEN_FILE.read_text(encoding='utf-8')).get('access_token')
         if not isinstance(token, str) or not token or any(c.isspace() for c in token):
@@ -265,7 +265,12 @@ def main(argv=None):
         if exc.status == 401:
             try:
                 from .telegram_notify import notify_critical_error
-                notify_critical_error('token_expired', 'Токен Яндекс Музыки истек – нужен повторный вход.')
+                notify_critical_error(
+                    'token_expired',
+                    'Токен Яндекс Музыки больше не действует – нужно заново войти в аккаунт.\n'
+                    'Открой Vault.command / Vault.cmd (пункт «Войти в Яндекс Музыку») '
+                    'или выполни в терминале: python3 -m ymexport login',
+                )
             except Exception:
                 pass
         return 41 if exc.status == 401 else 1
@@ -280,6 +285,14 @@ def main(argv=None):
         from .yandex_write import YandexWriteClient
         try:
             config = load_restore_config()
+            if config.get('telegram_enabled'):
+                try:
+                    from .telegram_bot import poll_once
+                    poll_once(config=config)
+                except Exception:
+                    pass
+                # Re-read config in case user toggled settings via Telegram buttons!
+                config = load_restore_config()
             if config.get('auto_update_ytdlp', True):
                 try:
                     maybe_update_ytdlp(

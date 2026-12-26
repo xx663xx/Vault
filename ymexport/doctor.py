@@ -98,8 +98,8 @@ def check_environment(*, check_auth: bool = False) -> tuple[bool, list[str]]:
             lines.append(f"[OK] Локальный токен найден ({TOKEN_FILE.relative_to(PROJECT_ROOT)})")
     else:
         ok = False
-        cmd_hint = r"scripts\windows\login.cmd" if IS_WINDOWS else "scripts/macos/login.command"
-        lines.append(f"[FAIL] Вход в Яндекс Музыку еще не выполнен (запусти python3 -m ymexport login или {cmd_hint})")
+        cmd_hint = "Vault.cmd" if IS_WINDOWS else "Vault.command"
+        lines.append(f"[FAIL] Вход в Яндекс Музыку еще не выполнен (выполни python3 -m ymexport login или открой {cmd_hint})")
 
     _, tz_label = configured_timezone(CONFIG_FILE)
     lines.append(f"[INFO] Часовой пояс: {tz_label}")

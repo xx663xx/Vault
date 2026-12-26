@@ -54,7 +54,14 @@ def _schedule_time(monitoring_dir: Path) -> tuple[int, int]:
     return 18, 0
 
 
-def _maybe_notify_failure(status: dict, current: datetime, result: int, notifier=send_os_notification) -> dict:
+def _maybe_notify_failure(
+    status: dict,
+    current: datetime,
+    result: int,
+    notifier=send_os_notification,
+    *,
+    project: Path | None = None,
+) -> dict:
     failures = int(status.get('consecutive_failures') or 0)
     if result == 0:
         status['consecutive_failures'] = 0
@@ -69,15 +76,29 @@ def _maybe_notify_failure(status: dict, current: datetime, result: int, notifier
     if last_notified and (current - last_notified).total_seconds() < NOTIFY_COOLDOWN_SECONDS:
         return status
     msg = (
-        'Токен Яндекс Музыки истек – нужен повторный вход.'
+        'Токен Яндекс Музыки больше не действует – нужно заново войти в аккаунт '
+        '(открой Vault.command / Vault.cmd или выполни: python3 -m ymexport login).'
         if token_expired
-        else f'Мониторинг музыки не смог обновиться {failures} раз подряд. Проверь scheduled-run.log.'
+        else f'Мониторинг музыки не смог обновиться {failures} раз подряд. Проверь data/monitoring/scheduled-run.log.'
     )
     status['last_error_alert'] = msg
     sent = bool(notifier('Мониторинг Яндекс Музыки', msg))
     try:
+        from .pipeline import load_restore_config
         from .telegram_notify import notify_critical_error
-        sent = notify_critical_error('token_expired' if token_expired else 'scheduler_failed', msg) or sent
+
+        base = Path(project) if project is not None else PROJECT_ROOT
+        cfg_path = base / 'data' / 'monitoring' / 'restore-config.json'
+        creds_path = base / '.local' / 'telegram-bot.json'
+        tg_state_path = base / 'data' / 'monitoring' / 'telegram-state.json'
+        cfg = load_restore_config(cfg_path)
+        sent = notify_critical_error(
+            'token_expired' if token_expired else 'scheduler_failed',
+            msg,
+            config=cfg,
+            creds_path=creds_path,
+            state_path=tg_state_path,
+        ) or sent
     except Exception:
         pass
     if sent:
@@ -135,7 +156,7 @@ def execute(project=PROJECT_ROOT, force=False, clock=None, runner=subprocess.run
                 'exit_code': result,
                 'last_success': latest.get('updated_at'),
             }
-            _maybe_notify_failure(final_status, finished, result, notifier=notifier)
+            _maybe_notify_failure(final_status, finished, result, notifier=notifier, project=project)
             dump_json(status_path, final_status)
             return result
     except BlockingIOError:

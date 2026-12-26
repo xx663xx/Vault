@@ -279,12 +279,17 @@ def _seed_current_project_ledger(state_path: Path = STATE_FILE) -> None:
 def main(argv=None) -> int:
     from .pipeline import load_restore_config, save_restore_config
     from .platform_utils import safe_umask
+    from .telegram_bot import TelegramApi, TelegramBotController, poll_once, run_bot_loop
 
-    parser = argparse.ArgumentParser(description="Настройка кратких Telegram-уведомлений без спама.")
-    parser.add_argument("--setup", action="store_true", help="Интерактивная настройка бота")
+    parser = argparse.ArgumentParser(description="Telegram-бот и уведомления Vault.")
+    parser.add_argument("--setup", action="store_true", help="Подключить бота по токену и открыть меню настроек")
+    parser.add_argument("--bot", "--listen", dest="bot", action="store_true",
+                        help="Запустить интерактивный режим бота с inline-кнопками")
+    parser.add_argument("--poll", action="store_true",
+                        help="Разово обработать новые команды, нажатия кнопок и ссылки из Telegram")
     parser.add_argument("--token", help="Токен бота от @BotFather")
     parser.add_argument("--chat-id", help="ID чата в Telegram (если не указан, определяется по /start)")
-    parser.add_argument("--test", action="store_true", help="Отправить тестовое сообщение")
+    parser.add_argument("--test", action="store_true", help="Отправить тестовое сообщение с главным меню")
     parser.add_argument("--disable", action="store_true", help="Отключить Telegram-уведомления")
     args = parser.parse_args(argv)
     safe_umask(0o077)
@@ -294,14 +299,25 @@ def main(argv=None) -> int:
         print("Telegram-уведомления отключены.", json.dumps(cfg, ensure_ascii=False))
         return 0
 
+    if args.poll:
+        count = poll_once()
+        print(f"Обработано событий Telegram: {count}.")
+        return 0
+
+    if args.bot:
+        return run_bot_loop()
+
     if args.test:
         cfg = load_restore_config()
         creds = load_credentials(CREDS_FILE, cfg)
         if not creds:
             print("Сначала настрой бота: python3 -m ymexport telegram --setup")
             return 1
-        ok = send_telegram_message(creds[0], creds[1], "Тестовое сообщение: уведомления Яндекс Музыки работают.")
-        print("Отправлено." if ok else "Не удалось отправить сообщение. Проверь токен, chat_id и сеть.")
+        api = TelegramApi(creds[0])
+        ctrl = TelegramBotController(api, creds[1])
+        body, kb = ctrl.render_home()
+        ok = api.send_message(creds[1], body, kb)
+        print("Главное меню отправлено в Telegram." if ok else "Не удалось отправить сообщение. Проверь токен, chat_id и сеть.")
         return 0 if ok else 1
 
     token = (args.token or "").strip()
@@ -314,27 +330,36 @@ def main(argv=None) -> int:
             print("Токен не указан или содержит лишние пробелы.")
             return 1
         if not chat_id:
-            print("2. Напиши своему новому боту /start в Telegram и нажми Enter (или введи chat_id вручную).")
-            manual = input("Нажми Enter для автоопределения или введи chat_id: ").strip()
+            print("2. Открой своего бота в Telegram, нажми Start (/start) и затем нажми Enter здесь.")
+            manual = input("Нажми Enter для автоопределения (или введи chat_id вручную): ").strip()
             chat_id = manual or detect_chat_id(token)
         if not chat_id:
-            print("Не удалось определить chat_id. Убедись, что отправил боту /start, и повтори.")
+            print("Не удалось определить chat_id. Убедись, что нажал Start в чате с ботом, и повтори.")
             return 1
 
     save_credentials(token, chat_id, CREDS_FILE)
     save_restore_config({**load_restore_config(), "telegram_enabled": True, "telegram_chat_id": chat_id})
     _seed_current_project_ledger(STATE_FILE)
-    ok = send_telegram_message(
-        token,
+    api = TelegramApi(token)
+    api.set_commands()
+    ctrl = TelegramBotController(api, chat_id)
+    body, kb = ctrl.render_home()
+    ok = api.send_message(
         chat_id,
-        "<b>Уведомления подключены</b>\n"
-        "Бот будет молчать в обычные дни и писать только когда трек восстановится, "
-        "появится оригинал в Яндексе или понадобится помощь.",
+        "<b>Telegram-бот подключен</b>\n\n" + body,
+        kb,
     )
     if not ok:
-        print("Данные сохранены, но тестовое сообщение не отправилось. Проверь токен и доступ к Telegram.")
+        print("Данные сохранены, но приветственное сообщение не отправилось. Проверь токен и доступ к Telegram.")
         return 1
-    print(f"Готово. Уведомления включены для chat_id={chat_id}.")
+    print(f"Готово! Бот подключен (chat_id={chat_id}), главное меню с кнопками отправлено в Telegram.")
+    if args.setup:
+        try:
+            ans = input("Запустить интерактивный режим бота сейчас, чтобы настроить все кнопками в Telegram? [Д/н]: ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans in ("", "д", "да", "y", "yes"):
+            return run_bot_loop(send_welcome=False)
     return 0
 
 

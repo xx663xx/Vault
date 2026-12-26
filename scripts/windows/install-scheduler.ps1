@@ -95,5 +95,5 @@ $TimeStr = "{0:D2}:{1:D2}" -f $Hour, $Minute
 Write-Host ""
 Write-Host "Готово! Задача '$TaskName' зарегистрирована в Планировщике заданий Windows." -ForegroundColor Green
 Write-Host "Расписание: ежедневно в $TimeStr + автоподхват через 2 минуты после входа в Windows."
-Write-Host "Чтобы включить автоматическую запись восстановленных треков в реальные плейлисты, запусти:"
-Write-Host "  scripts\windows\enable-auto-restore.cmd" -ForegroundColor Yellow
+Write-Host "Чтобы включить автоматическую запись восстановленных треков в реальные плейлисты, открой Vault.cmd (пункт «Настройки») или выполни:"
+Write-Host "  python -m ymexport restore --enable-auto" -ForegroundColor Yellow

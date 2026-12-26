@@ -207,3 +207,198 @@ class AuditFixesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InteractiveFeaturesTests(unittest.TestCase):
+    def test_scheduler_execute_on_temp_project_never_sends_real_telegram_alert(self):
+        from datetime import datetime
+        from types import SimpleNamespace
+        from zoneinfo import ZoneInfo
+        from ymexport.scheduler import execute
+
+        zone = ZoneInfo("Europe/Moscow")
+        with TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            runner = lambda *a, **kw: SimpleNamespace(returncode=41)
+            notifier = lambda *a, **kw: True
+            with patch("ymexport.telegram_notify.send_telegram_message",
+                       side_effect=AssertionError("Must not send real Telegram alert from temp project!")):
+                rc = execute(project, force=True, clock=lambda: datetime(2026, 12, 26, 18, 5, tzinfo=zone),
+                             runner=runner, notifier=notifier)
+            self.assertEqual(rc, 41)
+
+    def test_html_report_has_interactive_search_playlist_filter_and_copy_id(self):
+        state = {
+            "updated_at": "2026-12-26T12:00:00+00:00",
+            "collections": [
+                {"id": "likes", "title": "Мне нравится"},
+                {"id": "42:10", "title": "Ночной"},
+            ],
+            "tracks": {
+                "101": {
+                    "status": "unavailable",
+                    "platform_loss": True,
+                    "first_platform_loss": "2026-12-25T10:00:00+00:00",
+                    "memberships": {},
+                    "historical_memberships": {
+                        "likes": {"title": "Мне нравится", "positions": [1]},
+                        "42:10": {"title": "Ночной", "positions": [3]},
+                    },
+                    "metadata": {"title": "Deep Song", "artists": ["Artist"], "album": "Alb"},
+                }
+            },
+            "events": [],
+        }
+        page = render_report(state, problems=True)
+        self.assertIn('id="filter-search"', page)
+        self.assertIn('id="filter-playlist"', page)
+        self.assertIn('<option value="Ночной">Ночной</option>', page)
+        self.assertIn('data-copy-id="101"', page)
+        self.assertIn("script-src 'unsafe-inline'", page)
+
+    def test_existing_unavailable_tracks_are_listed_and_restorable_by_opt_in(self):
+        from ymexport.pipeline import list_existing_unavailable
+
+        client = FakeYandexWriteClient()
+        client.probe_responses["888"] = [{"id": "888", "available": False, "error": "no-rights"}]
+        client.tracks["999"] = {"id": "999", "available": True, "title": "Old Gray", "artists": [{"name": "Band"}]}
+        client.search_results = [{
+            "id": "999", "available": True, "title": "Old Gray",
+            "artists": [{"name": "Band"}], "albums": [{"id": 12, "title": "Alb"}], "durationMs": 180000,
+        }]
+        state = {
+            "updated_at": "2026-12-26T10:00:00+00:00",
+            "account_uid": "42",
+            "collections": [{"id": "likes", "title": "Мне нравится"}],
+            "tracks": {
+                "888": {
+                    "status": "unavailable",
+                    "platform_loss": False,
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [4]}},
+                    "historical_memberships": {"likes": {"title": "Мне нравится", "positions": [4]}},
+                    "metadata": {"title": "Old Gray", "artists": ["Band"], "album": "Alb", "duration_ms": 180000},
+                }
+            },
+            "events": [],
+        }
+        existing = list_existing_unavailable(state)
+        self.assertEqual([t["track_id"] for t in existing], ["888"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Default run ignores pre-existing gray tracks (safe!).
+            r_default = run_restore_pipeline(state, root / "lib", root / "out", client, apply_writes=True, allow_external=False)
+            self.assertEqual(r_default["counts"], {})
+
+            # Explicit --track-id restores the pre-existing gray track!
+            r_explicit = run_restore_pipeline(
+                state, root / "lib", root / "out", client,
+                apply_writes=True, allow_external=False, only_track_id="888",
+            )
+            self.assertEqual(r_explicit["counts"], {"restored": 1})
+            self.assertEqual(client.likes[0]["id"], "999")
+
+    def test_telegram_bot_inline_settings_manual_links_and_auth_guard(self):
+        from ymexport.pipeline import load_manual_sources, load_restore_config
+        from ymexport.telegram_bot import TelegramBotController
+
+        class FakeTgApi:
+            def __init__(self):
+                self.sent = []
+                self.edited = []
+                self.answers = []
+
+            def send_message(self, chat_id, text, reply_markup=None):
+                self.sent.append((str(chat_id), text, reply_markup))
+                return True
+
+            def edit_message(self, chat_id, message_id, text, reply_markup=None):
+                self.edited.append((str(chat_id), int(message_id), text, reply_markup))
+                return True
+
+            def answer_callback(self, callback_id, text=""):
+                self.answers.append((callback_id, text))
+                return True
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "restore-config.json"
+            state_path = root / "state.json"
+            queue_dir = root / "queue"
+            lib_dir = root / "manual"
+            tg_state = root / "tg-state.json"
+            tok_path = root / "token.json"
+            tok_path.write_text(json.dumps({"access_token": "tok"}), encoding="utf-8")
+            state_path.write_text(json.dumps({
+                "account_uid": "42",
+                "tracks": {
+                    "777": {
+                        "status": "unavailable",
+                        "memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
+                        "metadata": {"title": "Old Song", "artists": ["Singer"]},
+                    }
+                },
+                "events": [],
+            }), encoding="utf-8")
+
+            api = FakeTgApi()
+            ctrl = TelegramBotController(
+                api, "555",
+                config_path=cfg_path, state_path=state_path, queue_dir=queue_dir,
+                library_dir=lib_dir, tg_state_path=tg_state, token_path=tok_path,
+                update_runner=lambda: (True, "OK-UPDATE"),
+                restore_runner=lambda tid=None: (True, f"OK-RESTORE:{tid}"),
+            )
+
+            # 1. Stranger chat_id is strictly ignored!
+            ctrl.process_updates([
+                {"update_id": 1, "message": {"chat": {"id": 999}, "text": "/start"}},
+                {"update_id": 2, "callback_query": {"id": "c0", "message": {"chat": {"id": 999}, "message_id": 1}, "data": "set:toggle:auto_restore_real_playlists"}},
+            ])
+            self.assertEqual(api.sent, [])
+            self.assertFalse(load_restore_config(cfg_path)["auto_restore_real_playlists"])
+
+            # 2. Owner taps /start -> receives inline menu, then toggles settings via inline callbacks.
+            ctrl.process_updates([
+                {"update_id": 3, "message": {"chat": {"id": 555}, "text": "/start"}},
+                {"update_id": 4, "callback_query": {"id": "c1", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "set:toggle:auto_restore_real_playlists"}},
+                {"update_id": 5, "callback_query": {"id": "c2", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "set:hour:20"}},
+                {"update_id": 6, "callback_query": {"id": "c3", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "set:tz:2"}},
+                {"update_id": 7, "callback_query": {"id": "c4", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "set:cycle:cookies"}},
+            ])
+            cfg = load_restore_config(cfg_path)
+            self.assertTrue(cfg["auto_restore_real_playlists"])
+            self.assertEqual(cfg["schedule_hour"], 20)
+            self.assertEqual(cfg["timezone"], "Europe/Moscow")
+            self.assertEqual(cfg["youtube_cookies_browser"], "chrome")
+            self.assertEqual(len(api.edited), 4)
+
+            # 3. Manual link via button pick + URL, and via reply to alert with "force"!
+            ctrl.process_updates([
+                {"update_id": 8, "callback_query": {"id": "c5", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "linkpick:12345"}},
+                {"update_id": 9, "message": {"chat": {"id": 555}, "text": "https://soundcloud.com/a/b"}},
+                {"update_id": 10, "message": {
+                    "chat": {"id": 555},
+                    "text": "https://youtu.be/xyz123 force",
+                    "reply_to_message": {"text": "• Artist – Song – не найден (ID 67890)"},
+                }},
+            ])
+            manual = load_manual_sources(lib_dir)
+            self.assertEqual(manual["12345"]["url"], "https://soundcloud.com/a/b")
+            self.assertFalse(manual["12345"]["skip_quality_check"])
+            self.assertEqual(manual["67890"]["url"], "https://youtu.be/xyz123")
+            self.assertTrue(manual["67890"]["skip_quality_check"])
+
+            # 4. Replaying old update_id <= 10 is ignored (idempotent offset).
+            before_sent = len(api.sent)
+            ctrl.process_updates([{"update_id": 10, "message": {"chat": {"id": 555}, "text": "/start"}}])
+            self.assertEqual(len(api.sent), before_sent)
+
+            # 5. Old gray tracks screen renders track 777 as inline button.
+            ctrl.process_updates([
+                {"update_id": 11, "callback_query": {"id": "c6", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray:0"}},
+            ])
+            last_text, last_kb = api.edited[-1][2], api.edited[-1][3]
+            self.assertIn("Старые серые треки", last_text)
+            callbacks = [btn["callback_data"] for row in last_kb["inline_keyboard"] for btn in row]
+            self.assertIn("graypick:777", callbacks)

@@ -85,6 +85,7 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
 
     rows = []
     history_rows = []
+    playlist_titles: dict[str, None] = {}
     uploads = 0
     unavailable = 0
     restored_count = 0
@@ -142,7 +143,19 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
                 events.append('<li><time>' + esc(date(event['at'])) + '</time> ' + esc(labels.get(event['to'], event['to'])) + '</li>')
             if events:
                 description += '<ul class="history">' + ''.join(events) + '</ul>'
-        details = '<details class="track-details"><summary>Детали</summary>' + description + '</details>'
+        copy_btn = '<button type="button" class="copy-id" data-copy-id="' + esc(tid) + '">ID ' + esc(tid) + ' · копировать</button>'
+        details = '<details class="track-details"><summary>Детали</summary>' + description + copy_btn + '</details>'
+        row_members = record['historical_memberships'] if problems else record['memberships']
+        row_pl_titles = [str(m.get('title') or '').strip() for m in (row_members or {}).values() if m.get('title')]
+        if problems and rest and rest.get('destinations'):
+            for d in rest['destinations'].values():
+                t_name = str(d.get('title') or '').strip()
+                if t_name and t_name not in row_pl_titles:
+                    row_pl_titles.append(t_name)
+        for t_name in row_pl_titles:
+            playlist_titles[t_name] = None
+        search_blob = ' '.join([title, artists, str(meta.get('album') or ''), str(tid), *row_pl_titles]).lower()
+        pl_attr = '|' + '|'.join(t.replace('|', ' ') for t in row_pl_titles) + '|'
         if problems:
             status = record['status']
             if rest and status == 'unavailable' and rest.get('status') in restore_status_labels:
@@ -157,12 +170,17 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
                     reason_text = 'Противоречивый ответ API Яндекса; восстановление отложено.'
                 if reason_text:
                     reason_html = '<div class="reason">' + esc(reason_text) + '</div>'
+            is_finished = (status == 'present') or bool(rest and rest.get('status') == 'restored')
+            id_copy_inline = '' if is_finished else ('<div>' + copy_btn + '</div>')
             cells = ['<td>' + esc(title) + '</td>', '<td>' + esc(artists) + '</td>',
                      '<td>' + members(record['historical_memberships'], dest_map) + '</td>',
-                     '<td><span class="status ' + esc(badge_cls) + '">' + esc(badge_text) + '</span>' + reason_html + '</td>',
+                     '<td><span class="status ' + esc(badge_cls) + '">' + esc(badge_text) + '</span>' + reason_html + id_copy_inline + '</td>',
                      '<td class="date">' + esc(date(record.get('first_platform_loss'))) + '</td>', '<td>' + details + '</td>']
-            row_html = '<tr>' + ''.join(cells) + '</tr>'
-            is_finished = (status == 'present') or bool(rest and rest.get('status') == 'restored')
+            row_html = (
+                '<tr data-track-row="1" data-search="' + esc(search_blob)
+                + '" data-playlists="' + esc(pl_attr) + '">'
+                + ''.join(cells) + '</tr>'
+            )
             if is_finished:
                 history_rows.append(row_html)
             else:
@@ -172,7 +190,13 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
             cells = ['<td class="position">' + esc(positions) + '</td>', '<td>' + esc(title) + '</td>',
                      '<td>' + esc(artists) + '</td>', '<td>' + members(record['memberships']) + '</td>',
                      '<td>' + source + '</td>', '<td>' + details + '</td>']
-            rows.append('<tr>' + ''.join(cells) + '</tr>')
+            row_html = (
+                '<tr data-track-row="1" data-search="' + esc(search_blob)
+                + '" data-playlists="' + esc(pl_attr)
+                + '" data-source="' + ('upload' if upload else 'yandex') + '">'
+                + ''.join(cells) + '</tr>'
+            )
+            rows.append(row_html)
 
     title = 'Пропавшие треки' if problems else 'Каталог'
     headers = ['Трек', 'Исполнитель', 'Где был и куда добавлен', 'Статус', 'Обнаружен', ''] if problems else ['№', 'Трек', 'Исполнитель', 'Плейлисты', 'Источник', '']
@@ -211,13 +235,76 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
             + ')</summary><div class="table-wrap"><table class="problems">'
             + thead + '<tbody>' + ''.join(history_rows) + '</tbody></table></div></details>'
         )
+    sorted_playlists = sorted(playlist_titles.keys(), key=lambda name: (name != 'Мне нравится', name.casefold()))
+    pl_options = '<option value="">Все плейлисты</option>' + ''.join(
+        '<option value="' + esc(name.replace('|', ' ')) + '">' + esc(name) + '</option>'
+        for name in sorted_playlists
+    )
+    source_filter_html = ''
+    if not problems:
+        source_filter_html = (
+            '<select id="filter-source" aria-label="Фильтр по источнику">'
+            '<option value="">Все источники</option>'
+            '<option value="yandex">Яндекс</option>'
+            '<option value="upload">Личные загрузки</option>'
+            '</select>'
+        )
+    toolbar_html = (
+        '<section class="toolbar" aria-label="Поиск и фильтры">'
+        '<input type="search" id="filter-search" placeholder="Поиск по треку, исполнителю, плейлисту или ID..." autocomplete="off">'
+        '<select id="filter-playlist" aria-label="Фильтр по плейлисту">' + pl_options + '</select>'
+        + source_filter_html
+        + '<span id="filter-count" class="filter-count" aria-live="polite"></span>'
+        '</section>'
+    )
+    script_html = (
+        '<script>(function(){'
+        'var q=document.getElementById("filter-search");'
+        'var pl=document.getElementById("filter-playlist");'
+        'var src=document.getElementById("filter-source");'
+        'var cnt=document.getElementById("filter-count");'
+        'var rows=Array.prototype.slice.call(document.querySelectorAll("tr[data-track-row]"));'
+        'var arch=document.querySelector(".archive-section");'
+        'function apply(){'
+        'var term=(q?q.value:"").trim().toLowerCase();'
+        'var pval=pl?pl.value:"";'
+        'var sval=src?src.value:"";'
+        'var active=Boolean(term||pval||sval);'
+        'var shown=0,archShown=0;'
+        'for(var i=0;i<rows.length;i++){'
+        'var r=rows[i];'
+        'var ok=(!term||(r.getAttribute("data-search")||"").indexOf(term)!==-1)'
+        '&&(!pval||(r.getAttribute("data-playlists")||"").indexOf("|"+pval+"|")!==-1)'
+        '&&(!sval||r.getAttribute("data-source")===sval);'
+        'r.classList.toggle("is-hidden",!ok);'
+        'if(ok){shown++;if(arch&&arch.contains(r))archShown++;}'
+        '}'
+        'if(arch&&active&&archShown>0)arch.open=true;'
+        'if(cnt)cnt.textContent=active?("Показано: "+shown+" из "+rows.length):"";'
+        '}'
+        'if(q)q.addEventListener("input",apply);'
+        'if(pl)pl.addEventListener("change",apply);'
+        'if(src)src.addEventListener("change",apply);'
+        'document.addEventListener("click",function(e){'
+        'var btn=e.target.closest?e.target.closest(".copy-id"):null;'
+        'if(!btn)return;'
+        'var val=btn.getAttribute("data-copy-id")||"";'
+        'function mark(){var orig=btn.textContent;btn.textContent="Скопировано";btn.classList.add("copied");'
+        'setTimeout(function(){btn.textContent=orig;btn.classList.remove("copied");},1400);}'
+        'if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(val).then(mark,fallback);}else{fallback();}'
+        'function fallback(){var ta=document.createElement("textarea");ta.value=val;ta.style.position="fixed";ta.style.opacity="0";'
+        'document.body.appendChild(ta);ta.select();try{document.execCommand("copy");mark();}catch(_){}document.body.removeChild(ta);}'
+        '});'
+        '})();</script>'
+    )
     css = Path(__file__).with_name('report_style.css').read_text(encoding='utf-8')
     return ('<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; base-uri \'none\'">'
             '<title>' + title + ' · Яндекс Музыка</title><style>' + css + '</style></head><body>'
             '<main><header><span class="brand">Моя музыка</span>' + nav + '</header><section class="heading">'
             '<div><h1>' + title + '</h1><div class="counts">' + stats + '</div></div>'
             '<p class="updated">Обновлено <time>' + esc(date(state['updated_at'])) + '</time><span>' + esc(tz_label) + '</span></p></section>'
             + alert_html
+            + toolbar_html
             + '<div class="table-wrap"><table class="' + ('problems' if problems else 'catalog') + '">'
-            + thead + '<tbody>' + body + '</tbody></table></div>' + archive_html + '</main></body></html>')
+            + thead + '<tbody>' + body + '</tbody></table></div>' + archive_html + '</main>' + script_html + '</body></html>')

@@ -1,6 +1,7 @@
 """Automated idempotent restoration pipeline with crash recovery ledger."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 import shutil
@@ -884,8 +885,57 @@ def build_track_entry(state: dict, track_id: str, event: dict, existing: dict | 
     return entry
 
 
-def _latest_loss_events(state: dict) -> dict[str, dict]:
-    """Merge memberships across repeated loss events so playlists from an earlier loss are not lost."""
+def list_existing_unavailable(state: dict) -> list[dict]:
+    """Return currently unavailable tracks that were already gray before monitoring started (no loss event)."""
+    tracked_losses = {
+        str(ev.get("track_id"))
+        for ev in (state.get("events") or [])
+        if ev.get("kind") == "platform_unavailable"
+    }
+    items = []
+    for tid, track in (state.get("tracks") or {}).items():
+        if str(tid) in tracked_losses:
+            continue
+        if track.get("status") != "unavailable":
+            continue
+        meta = track.get("metadata") or {}
+        memberships = track.get("memberships") or track.get("historical_memberships") or {}
+        items.append({
+            "track_id": str(tid),
+            "title": meta.get("title") or meta.get("filename") or str(tid),
+            "version": meta.get("version") or "",
+            "artists": list(meta.get("artists") or []),
+            "artist": ", ".join(meta.get("artists") or []),
+            "album": meta.get("album") or "",
+            "duration_ms": meta.get("duration_ms"),
+            "memberships": {cid: m.get("title") or cid for cid, m in memberships.items()},
+        })
+    return items
+
+
+def _synthetic_loss_event(state: dict, track_id: str) -> dict | None:
+    track = (state.get("tracks") or {}).get(track_id)
+    if not track or track.get("status") != "unavailable":
+        return None
+    memberships = copy.deepcopy(track.get("memberships") or track.get("historical_memberships") or {})
+    if not memberships:
+        return None
+    return {
+        "at": track.get("first_unavailable") or state.get("updated_at") or now(),
+        "track_id": track_id,
+        "kind": "platform_unavailable",
+        "previous_memberships": memberships,
+        "synthetic_existing_unavailable": True,
+    }
+
+
+def _latest_loss_events(
+    state: dict,
+    *,
+    include_existing_unavailable: bool = False,
+    only_track_id: str | None = None,
+) -> dict[str, dict]:
+    """Merge memberships across repeated loss events, with opt-in support for pre-existing gray tracks."""
     losses: dict[str, dict] = {}
     for event in state.get("events", []):
         if event.get("kind") != "platform_unavailable":
@@ -898,6 +948,17 @@ def _latest_loss_events(state: dict) -> dict[str, dict]:
             merged_members = dict(prev.get("previous_memberships") or {})
             merged_members.update(event.get("previous_memberships") or {})
             losses[tid] = {**event, "previous_memberships": merged_members}
+
+    if include_existing_unavailable:
+        for tid in (state.get("tracks") or {}):
+            if tid not in losses:
+                synth = _synthetic_loss_event(state, tid)
+                if synth is not None:
+                    losses[tid] = synth
+    elif only_track_id and only_track_id not in losses:
+        synth = _synthetic_loss_event(state, only_track_id)
+        if synth is not None:
+            losses[only_track_id] = synth
     return losses
 
 
@@ -1092,6 +1153,7 @@ def run_restore_pipeline(
     retry_not_found_days: int = 3,
     cleanup_after_restore: bool = True,
     upgrade_ugc_to_yandex_catalog: bool = True,
+    include_existing_unavailable: bool = False,
     notify=print,
 ) -> dict:
     """Full daily pipeline: verify each missing ID -> find/prepare copy -> optionally apply to real playlists."""
@@ -1112,7 +1174,11 @@ def run_restore_pipeline(
     upgraded_ids: list[str] = []
     with locked(output_dir):
         ledger = load_ledger(output_dir, uid)
-        losses = _latest_loss_events(state)
+        losses = _latest_loss_events(
+            state,
+            include_existing_unavailable=include_existing_unavailable,
+            only_track_id=only_track_id,
+        )
         for track_id, event in losses.items():
             if only_track_id and track_id != only_track_id:
                 continue
@@ -1264,7 +1330,7 @@ def run_test_playlist(
 
     with locked(output_dir):
         ledger = load_ledger(output_dir, uid)
-        losses = _latest_loss_events(state)
+        losses = _latest_loss_events(state, only_track_id=track_id)
         candidates = [tid for tid, ev in losses.items()
                       if state["tracks"].get(tid, {}).get("status") == "unavailable"]
         if track_id:

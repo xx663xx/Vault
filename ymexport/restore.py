@@ -286,7 +286,7 @@ def _read_token() -> str:
     if not TOKEN_FILE.exists():
         raise ApiError(
             'Сначала выполни вход в Яндекс Музыку: python3 -m ymexport login '
-            '(или запусти scripts/macos/login.command / scripts/windows/login.cmd).'
+            '(или открой Vault.command / Vault.cmd).'
         )
     token = json.loads(TOKEN_FILE.read_text(encoding='utf-8')).get('access_token')
     if not isinstance(token, str) or not token or any(c.isspace() for c in token):
@@ -296,6 +296,7 @@ def _read_token() -> str:
 
 def main(argv=None):
     from .pipeline import (
+        list_existing_unavailable,
         load_ledger,
         load_restore_config,
         run_restore_pipeline,
@@ -313,7 +314,11 @@ def main(argv=None):
     parser.add_argument('--auto', action='store_true', help='Использовать режим из data/monitoring/restore-config.json')
     parser.add_argument('--no-external', action='store_true', help='Не искать аудио на SoundCloud, YouTube и Bandcamp')
     parser.add_argument('--force-retry', action='store_true', help='Игнорировать паузу повтора для ненайденных треков')
-    parser.add_argument('--track-id', help='Обработать только указанный ID трека')
+    parser.add_argument('--track-id', help='Обработать только указанный ID трека (в том числе старый серый трек)')
+    parser.add_argument('--include-existing-unavailable', action='store_true',
+                        help='Включить в восстановление треки, которые уже были серыми до начала мониторинга')
+    parser.add_argument('--list-existing-unavailable', action='store_true',
+                        help='Показать список старых серых треков без запуска восстановления')
     parser.add_argument('--test-playlist', metavar='TITLE', help='Прогнать один трек в приватный тестовый плейлист')
     parser.add_argument('--enable-auto', action='store_true', help='Включить запись в реальные плейлисты по расписанию')
     parser.add_argument('--disable-auto', action='store_true', help='Отключить запись в реальные плейлисты по расписанию')
@@ -328,6 +333,10 @@ def main(argv=None):
         if not args.state.is_file():
             raise ApiError('Файл каталога еще не создан. Сначала обнови каталог: python3 -m ymexport update')
         state_data = json.loads(args.state.read_text(encoding='utf-8'))
+        if args.list_existing_unavailable:
+            existing = list_existing_unavailable(state_data)
+            print(json.dumps({'count': len(existing), 'tracks': existing}, ensure_ascii=False, indent=2))
+            return 0
         if args.status:
             ledger = load_ledger(args.output, state_data['account_uid'])
             print(json.dumps(format_restore_summary(ledger), ensure_ascii=False, indent=2))
@@ -341,6 +350,12 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         cfg = load_restore_config()
+        if args.state.resolve() == STATE.resolve() and cfg.get('telegram_enabled'):
+            try:
+                from .telegram_bot import poll_once
+                poll_once(config=cfg)
+            except Exception:
+                pass
         apply_writes = args.apply or (args.auto and cfg.get('auto_restore_real_playlists', False))
         report = run_restore_pipeline(
             state_data, args.library, args.output, client,
@@ -349,6 +364,7 @@ def main(argv=None):
             retry_not_found_days=int(cfg.get('retry_not_found_days', 3)),
             cleanup_after_restore=bool(cfg.get('cleanup_after_restore', True)),
             upgrade_ugc_to_yandex_catalog=bool(cfg.get('upgrade_ugc_to_yandex_catalog', True)),
+            include_existing_unavailable=bool(args.include_existing_unavailable),
         )
         ledger = load_ledger(args.output, state_data['account_uid'])
         if args.state.resolve() == STATE.resolve():

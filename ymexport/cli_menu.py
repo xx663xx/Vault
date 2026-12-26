@@ -1,0 +1,251 @@
+"""Interactive terminal menu for configuring and running Vault without memorizing flags."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from .paths import (
+    CATALOG_REPORT,
+    CONFIG_FILE,
+    MANUAL_FILES_DIR,
+    MISSING_REPORT,
+    RESTORE_QUEUE_DIR,
+    STATE_FILE,
+    TELEGRAM_CREDS_FILE,
+    TOKEN_FILE,
+    configured_timezone,
+)
+from .pipeline import list_existing_unavailable, load_restore_config, save_restore_config
+from .platform_utils import IS_WINDOWS
+from .telegram_bot import COOKIES_CYCLE, RETRY_CYCLE, TIMEZONE_CHOICES, save_manual_source
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+
+
+def _on_off(flag: bool) -> str:
+    return "ВКЛ" if flag else "ВЫКЛ"
+
+
+def _open_file(path: Path) -> None:
+    if not path.is_file():
+        print(f"Файл еще не создан: {path}")
+        return
+    if IS_WINDOWS:
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.run(["open", str(path)], check=False)
+    else:
+        subprocess.run(["xdg-open", str(path)], check=False)
+
+
+def _settings_menu() -> None:
+    while True:
+        cfg = load_restore_config(CONFIG_FILE)
+        tz_val = str(cfg.get("timezone") or "").strip()
+        tz_name = next((label for code, label in TIMEZONE_CHOICES if code == tz_val), tz_val or "Системный")
+        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
+        cookies = str(cfg.get("youtube_cookies_browser") or "").strip() or "выкл"
+        print("\n--- Настройки Vault ---")
+        print(f"1. Автовосстановление в реальные плейлисты: {_on_off(bool(cfg.get('auto_restore_real_playlists')))}")
+        print(f"2. Время ежедневного запуска: {sched}")
+        print(f"3. Часовой пояс: {tz_name}")
+        print(f"4. Автозамена UGC-копии на оригинал Яндекса: {_on_off(bool(cfg.get('upgrade_ugc_to_yandex_catalog', True)))}")
+        print(f"5. Пауза перед повтором поиска: {int(cfg.get('retry_not_found_days', 3))} дн.")
+        print(f"6. Cookies YouTube из браузера: {cookies}")
+        print(f"7. Автоудаление временных MP3: {_on_off(bool(cfg.get('cleanup_after_restore', True)))}")
+        print(f"8. Автообновление yt-dlp: {_on_off(bool(cfg.get('auto_update_ytdlp', True)))}")
+        print(f"9. Уведомления Telegram: {_on_off(bool(cfg.get('telegram_enabled', False)))}")
+        print("0. Назад")
+        choice = input("Выбери пункт: ").strip()
+        if choice == "0" or not choice:
+            return
+        if choice == "1":
+            save_restore_config({**cfg, "auto_restore_real_playlists": not bool(cfg.get("auto_restore_real_playlists"))})
+        elif choice == "2":
+            raw = input("Введи время в формате ЧЧ:ММ (например 18:00): ").strip()
+            parts = raw.split(":")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                h, m = max(0, min(23, int(parts[0]))), max(0, min(59, int(parts[1])))
+                save_restore_config({**cfg, "schedule_hour": h, "schedule_minute": m})
+                print(f"Сохранено: {h:02d}:{m:02d}. Если используешь автозапуск ОС, обнови расписание в пункте 6.")
+            else:
+                print("Неверный формат времени.")
+        elif choice == "3":
+            for idx, (code, label) in enumerate(TIMEZONE_CHOICES):
+                print(f"  {idx}. {label}" + (f" ({code})" if code else ""))
+            raw = input("Номер пояса или IANA-имя (Enter – отмена): ").strip()
+            if raw.isdigit() and 0 <= int(raw) < len(TIMEZONE_CHOICES):
+                save_restore_config({**cfg, "timezone": TIMEZONE_CHOICES[int(raw)][0]})
+            elif raw:
+                save_restore_config({**cfg, "timezone": raw})
+        elif choice == "4":
+            save_restore_config({**cfg, "upgrade_ugc_to_yandex_catalog": not bool(cfg.get("upgrade_ugc_to_yandex_catalog", True))})
+        elif choice == "5":
+            cur = int(cfg.get("retry_not_found_days", 3))
+            nxt = RETRY_CYCLE[(RETRY_CYCLE.index(cur) + 1) % len(RETRY_CYCLE)] if cur in RETRY_CYCLE else 3
+            save_restore_config({**cfg, "retry_not_found_days": nxt})
+        elif choice == "6":
+            cur = str(cfg.get("youtube_cookies_browser") or "").strip().lower()
+            nxt = COOKIES_CYCLE[(COOKIES_CYCLE.index(cur) + 1) % len(COOKIES_CYCLE)] if cur in COOKIES_CYCLE else ""
+            save_restore_config({**cfg, "youtube_cookies_browser": nxt})
+        elif choice == "7":
+            save_restore_config({**cfg, "cleanup_after_restore": not bool(cfg.get("cleanup_after_restore", True))})
+        elif choice == "8":
+            save_restore_config({**cfg, "auto_update_ytdlp": not bool(cfg.get("auto_update_ytdlp", True))})
+        elif choice == "9":
+            save_restore_config({**cfg, "telegram_enabled": not bool(cfg.get("telegram_enabled", False))})
+
+
+def _telegram_menu() -> None:
+    from .telegram_notify import main as tg_main
+
+    while True:
+        cfg = load_restore_config(CONFIG_FILE)
+        has_creds = TELEGRAM_CREDS_FILE.is_file()
+        print("\n--- Telegram-бот ---")
+        print(f"Статус: {'подключен' if has_creds else 'не настроен'} | Уведомления: {_on_off(bool(cfg.get('telegram_enabled')))}")
+        print("1. Подключить бота (вставить токен от @BotFather)")
+        print("2. Запустить интерактивный режим бота (настройка и управление кнопками в Telegram)")
+        print("3. Отправить главное меню с кнопками в Telegram (тест)")
+        print("4. Разово проверить ответы и команды из Telegram")
+        print("0. Назад")
+        choice = input("Выбери пункт: ").strip()
+        if choice == "0" or not choice:
+            return
+        if choice == "1":
+            tg_main(["--setup"])
+        elif choice == "2":
+            tg_main(["--bot"])
+        elif choice == "3":
+            tg_main(["--test"])
+        elif choice == "4":
+            tg_main(["--poll"])
+
+
+def _gray_tracks_menu() -> None:
+    from .restore import main as restore_main
+
+    if not STATE_FILE.is_file():
+        print("Каталог еще не собран. Сначала выполни пункт 1 (Обновить каталог).")
+        return
+    state = _read_json(STATE_FILE)
+    items = list_existing_unavailable(state)
+    if not items:
+        print("Старых серых треков в каталоге не найдено.")
+        return
+    print(f"\nНайдено старых серых треков: {len(items)}")
+    for idx, tr in enumerate(items[:20], 1):
+        pls = ", ".join(list(tr["memberships"].values())[:2])
+        print(f"  {idx}. [{tr['track_id']}] {tr['artist']} – {tr['title']} ({pls})")
+    if len(items) > 20:
+        print(f"  …и еще {len(items) - 20} (полный список: python3 -m ymexport restore --list-existing-unavailable)")
+    print("\nВведи номер трека (или ID), чтобы восстановить его, 'all' – попробовать все, либо Enter – назад.")
+    choice = input("Выбор: ").strip()
+    if not choice:
+        return
+    if choice.lower() == "all":
+        confirm = input("Восстановить все старые серые треки в реальные плейлисты? [д/Н]: ").strip().lower()
+        if confirm in ("д", "да", "y", "yes"):
+            restore_main(["--apply", "--include-existing-unavailable", "--force-retry"])
+        return
+    tid = choice
+    if choice.isdigit() and 1 <= int(choice) <= min(20, len(items)):
+        tid = items[int(choice) - 1]["track_id"]
+    link = input("Опционально вставь ручную ссылку (Enter – автопоиск): ").strip()
+    if link.startswith(("http://", "https://")):
+        save_manual_source(tid, link, library_dir=MANUAL_FILES_DIR)
+        print("Ссылка сохранена в data/manual-files/manual-sources.json.")
+    restore_main(["--apply", "--force-retry", "--track-id", tid])
+
+
+def _scheduler_menu() -> None:
+    from .os_scheduler import install_scheduler, uninstall_scheduler
+
+    print("\n--- Фоновый автозапуск ---")
+    print("1. Установить / обновить ежедневное расписание ОС")
+    print("2. Удалить расписание ОС")
+    print("0. Назад")
+    choice = input("Выбери пункт: ").strip()
+    if choice == "1":
+        _, msg = install_scheduler()
+        print(msg)
+    elif choice == "2":
+        _, msg = uninstall_scheduler()
+        print(msg)
+
+
+def run_interactive_menu() -> int:
+    from .doctor import main as doctor_main
+    from .monitor import main as monitor_main
+    from .restore import main as restore_main
+
+    while True:
+        cfg = load_restore_config(CONFIG_FILE)
+        token_ok = TOKEN_FILE.is_file() and bool(_read_json(TOKEN_FILE).get("access_token"))
+        tg_ok = TELEGRAM_CREDS_FILE.is_file()
+        _, tz_label = configured_timezone(CONFIG_FILE)
+        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d} ({tz_label})"
+        ledger = _read_json(RESTORE_QUEUE_DIR / "restore-state.json")
+        tracks = (ledger.get("tracks") or {}).values()
+        restored = sum(1 for t in tracks if t.get("status") == "restored")
+        queued = sum(1 for t in tracks if t.get("status") not in ("restored", "available_again"))
+
+        print("\n========================================")
+        print("  Vault – Яндекс Музыка")
+        print("========================================")
+        print(f"  Токен Яндекса: {'подключен' if token_ok else 'НЕ НАСТРОЕН (выбери пункт 3)'}")
+        print(f"  Автовосстановление: {_on_off(bool(cfg.get('auto_restore_real_playlists')))} | Расписание: {sched}")
+        print(f"  Telegram-бот: {'подключен' if tg_ok else 'не настроен'} | Восстановлено: {restored}, в очереди: {queued}")
+        print("----------------------------------------")
+        print("  1. Обновить каталог и запустить восстановление")
+        print("  2. Настройки")
+        print("  3. Войти в Яндекс Музыку (получить / обновить токен)")
+        print("  4. Telegram-бот (подключить / запустить меню с кнопками)")
+        print("  5. Старые серые треки (посмотреть / восстановить)")
+        print("  6. Фоновый автозапуск (установить / удалить расписание)")
+        print("  7. Повторить восстановление очереди сейчас")
+        print("  8. Проверить систему (doctor)")
+        print("  9. Открыть HTML-отчеты в браузере")
+        print("  0. Выход")
+        try:
+            choice = input("\nВыбери действие: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+        if choice == "0":
+            return 0
+        if choice == "1":
+            monitor_main([])
+        elif choice == "2":
+            _settings_menu()
+        elif choice == "3":
+            from .__main__ import main as cli_main
+            cli_main(["login"])
+        elif choice == "4":
+            _telegram_menu()
+        elif choice == "5":
+            _gray_tracks_menu()
+        elif choice == "6":
+            _scheduler_menu()
+        elif choice == "7":
+            try:
+                restore_main(["--apply", "--force-retry"])
+            except SystemExit:
+                pass
+        elif choice == "8":
+            doctor_main(["--check-auth"])
+        elif choice == "9":
+            _open_file(CATALOG_REPORT)
+            _open_file(MISSING_REPORT)
+        else:
+            print("Неизвестный пункт. Введи цифру от 0 до 9.")

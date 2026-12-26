@@ -70,6 +70,16 @@ dd{margin:0;color:var(--secondary);overflow-wrap:anywhere}
 .muted{color:var(--muted)}
 .empty{text-align:center;padding:48px;color:var(--muted)}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:0 0 16px}
+.toolbar input[type=search],.toolbar select{height:38px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:14px}
+.toolbar input[type=search]{flex:1 1 280px;min-width:200px}
+.toolbar select{flex:0 1 240px;max-width:100%}
+.toolbar input:focus,.toolbar select:focus{outline:2px solid #5b6570;outline-offset:1px}
+.filter-count{margin-left:auto;font-size:13px;color:var(--secondary);font-variant-numeric:tabular-nums}
+.copy-id{margin-top:6px;display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--line);border-radius:6px;background:#fafafa;color:var(--secondary);font:inherit;font-size:11px;cursor:pointer;font-variant-numeric:tabular-nums}
+.copy-id:hover{color:var(--ink);border-color:#c8cbd0;background:#f2f3f5}
+.copy-id.copied{background:#edf4ed;border-color:#c3dbc2;color:#466344}
+tr.is-hidden{display:none}
 @media(max-width:1050px){main{padding:0 20px 32px}.catalog,.problems{min-width:900px}.heading{align-items:flex-start}.updated{max-width:180px}}
-@media(max-width:600px){main{padding:0 16px 24px}header{height:64px;gap:16px}.brand{font-size:16px}nav{gap:16px}nav a{font-size:13px;padding:0}.heading{display:block;padding:24px 0 20px}h1{font-size:28px}.counts{gap:16px}.updated{text-align:left;margin-top:16px;max-width:none}.updated>span{display:inline;margin-left:8px}.table-wrap{border-radius:8px}}
-@media print{body{background:#fff}main{padding:0}header,.track-details{display:none}.table-wrap{border:0;overflow:visible}table{font-size:10px}td,th{padding:8px}.heading{padding:16px 0}}
+@media(max-width:600px){main{padding:0 16px 24px}header{height:64px;gap:16px}.brand{font-size:16px}nav{gap:16px}nav a{font-size:13px;padding:0}.heading{display:block;padding:24px 0 20px}h1{font-size:28px}.counts{gap:16px}.updated{text-align:left;margin-top:16px;max-width:none}.updated>span{display:inline;margin-left:8px}.table-wrap{border-radius:8px}.filter-count{margin-left:0}}
+@media print{body{background:#fff}main{padding:0}header,.track-details,.toolbar,.copy-id{display:none}.table-wrap{border:0;overflow:visible}table{font-size:10px}td,th{padding:8px}.heading{padding:16px 0}}
