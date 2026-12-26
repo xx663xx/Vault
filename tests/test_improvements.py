@@ -394,6 +394,58 @@ class ImprovementsTests(unittest.TestCase):
             self.assertEqual(report["session_restored"], ["Band – Song"])
             self.assertTrue(any(ev.get("index") == 1 and ev.get("total") == 1 for ev in progress_events))
 
+    def test_manual_cover_file_restores_missing_cover_track_and_cleans_up(self):
+        try:
+            ffmpeg = media_tool("ffmpeg")
+            media_tool("ffprobe")
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+        from PIL import Image
+
+        client = FakeYandexWriteClient()
+        client.probe_responses["515"] = [{"id": "515", "available": False, "error": "no-rights"}]
+        state = {
+            "updated_at": "2026-12-26T10:00:00+00:00",
+            "account_uid": "42",
+            "collections": [{"id": "likes", "title": "Мне нравится"}],
+            "tracks": {
+                "515": {
+                    "status": "unavailable",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
+                    "metadata": {"title": "THE TRUTH", "artists": ["BERRYMANE"], "album": "", "duration_ms": 5000},
+                }
+            },
+            "events": [{
+                "track_id": "515", "kind": "platform_unavailable", "at": "2026-12-26T10:00:00+00:00",
+                "previous_memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
+            }],
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "lib"
+            out = root / "out"
+            lib.mkdir()
+            wav = root / "src.wav"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", str(wav)],
+                check=True,
+            )
+            tg_cover = lib / "telegram_cover_515.jpg"
+            Image.new("RGB", (600, 600), (180, 40, 40)).save(tg_cover, format="JPEG")
+            (lib / "manual-sources.json").write_text(json.dumps({
+                "515": {"file": str(wav), "cover_file": str(tg_cover), "skip_quality_check": True},
+            }), encoding="utf-8")
+            with patch("ymexport.pipeline.resolve_artwork", side_effect=AssertionError("Must use manual cover_file")):
+                report = run_restore_pipeline(
+                    state, lib, out, client,
+                    apply_writes=True, allow_external=False, cleanup_after_restore=True, notify=lambda *_: None,
+                )
+            self.assertEqual(report["counts"], {"restored": 1})
+            self.assertEqual(load_ledger(out, "42")["tracks"]["515"]["cover_source"], "manual_cover_file")
+            self.assertFalse(tg_cover.exists())
+            self.assertNotIn("515", load_manual_sources(lib))
+
 
 if __name__ == "__main__":
     unittest.main()

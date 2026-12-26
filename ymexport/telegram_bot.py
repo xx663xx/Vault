@@ -37,6 +37,7 @@ URL_RE = re.compile(r"https?://\S+", re.I)
 EXPLICIT_TRACK_ID_RE = re.compile(r"\bID\s*[:#]?\s*(\d{3,})\b", re.I)
 TRACK_ID_MSG_RE = re.compile(r"(?:^|\bID\s*[:#]?\s*)(\d{3,})", re.I)
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".aiff"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_TG_FILE_BYTES = 20 * 1024 * 1024
 
 TIMEZONE_CHOICES = (
@@ -230,7 +231,15 @@ class TelegramApi:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return False
 
-    def download_file(self, file_id: str, dest_dir: Path, filename_stem: str, default_ext: str = ".mp3") -> Path | None:
+    def download_file(
+        self,
+        file_id: str,
+        dest_dir: Path,
+        filename_stem: str,
+        default_ext: str = ".mp3",
+        *,
+        allowed_exts: set[str] | None = None,
+    ) -> Path | None:
         info = self.call("getFile", {"file_id": str(file_id)}, timeout=20)
         result = info.get("result") if isinstance(info, dict) and info.get("ok") else None
         if not isinstance(result, dict) or not result.get("file_path"):
@@ -241,9 +250,10 @@ class TelegramApi:
         file_path = str(result["file_path"]).lstrip("/")
         if ".." in file_path:
             return None
+        valid_exts = allowed_exts if allowed_exts is not None else AUDIO_EXTS
         ext = Path(file_path).suffix.lower()
-        if ext not in AUDIO_EXTS:
-            ext = default_ext if default_ext in AUDIO_EXTS else ".mp3"
+        if ext not in valid_exts:
+            ext = default_ext if default_ext in valid_exts else next(iter(valid_exts), ".bin")
         dl_url = f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -299,8 +309,14 @@ def save_manual_source(
     tid = base_id(track_id.strip())
 
     def _mutate(data: dict) -> dict:
-        if skip_quality_check:
-            data[tid] = {"url": url.strip(), "cover_url": "", "skip_quality_check": True}
+        existing = data.get(tid)
+        cover_file = existing.get("cover_file", "") if isinstance(existing, dict) else ""
+        cover_url = existing.get("cover_url", "") if isinstance(existing, dict) else ""
+        if skip_quality_check or cover_file or cover_url:
+            entry = {"url": url.strip(), "cover_url": cover_url, "skip_quality_check": bool(skip_quality_check)}
+            if cover_file:
+                entry["cover_file"] = cover_file
+            data[tid] = entry
         else:
             data[tid] = url.strip()
         return data
@@ -323,7 +339,40 @@ def save_manual_file(
     tid = base_id(track_id.strip())
 
     def _mutate(data: dict) -> dict:
-        data[tid] = {"file": str(Path(file_path).resolve()), "cover_url": "", "skip_quality_check": bool(skip_quality_check)}
+        existing = data.get(tid)
+        cover_file = existing.get("cover_file", "") if isinstance(existing, dict) else ""
+        cover_url = existing.get("cover_url", "") if isinstance(existing, dict) else ""
+        entry = {"file": str(Path(file_path).resolve()), "cover_url": cover_url, "skip_quality_check": bool(skip_quality_check)}
+        if cover_file:
+            entry["cover_file"] = cover_file
+        data[tid] = entry
+        return data
+
+    update_json_locked(path, _mutate)
+    return path
+
+
+def save_manual_cover(
+    track_id: str,
+    cover_path: Path,
+    *,
+    library_dir: Path = MANUAL_FILES_DIR,
+) -> Path:
+    """Bind a local cover image (sent via Telegram) to a track ID without overwriting its audio source."""
+    library_dir = Path(library_dir)
+    library_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = library_dir / "manual-sources.json"
+    tid = base_id(track_id.strip())
+    resolved = str(Path(cover_path).resolve())
+
+    def _mutate(data: dict) -> dict:
+        existing = data.get(tid)
+        if isinstance(existing, str):
+            data[tid] = {"url": existing, "cover_file": resolved, "cover_url": "", "skip_quality_check": False}
+        elif isinstance(existing, dict):
+            data[tid] = {**existing, "cover_file": resolved}
+        else:
+            data[tid] = {"cover_file": resolved}
         return data
 
     update_json_locked(path, _mutate)
@@ -519,6 +568,7 @@ class TelegramBotController:
             ("gray:", self._cb_gray_page),
             ("graypick:", self._cb_gray_pick),
             ("linkpick:", self._cb_link_pick),
+            ("coverpick:", self._cb_cover_pick),
             ("ignore:", self._cb_ignore),
             ("unignore:", self._cb_unignore),
             ("send_preview:", self._cb_send_preview),
@@ -888,6 +938,8 @@ class TelegramBotController:
         rows: list[list[tuple[str, str]]] = []
         if item.get("status") in ("ready", "copy_ready"):
             rows.append([("⬆️ Записать в плейлисты", f"act:apply_one:{tid}")])
+        if item.get("status") == "missing_cover":
+            rows.append([("🖼 Отправить обложку", f"coverpick:{tid}")])
         preview = item.get("preview_file")
         preview_src = item.get("preview_source_file")
         if preview and Path(preview).is_file():
@@ -895,7 +947,11 @@ class TelegramBotController:
         if (preview_src and Path(preview_src).is_file()) or (preview and Path(preview).is_file()):
             rows.append([("✅ Загрузить этот вариант", f"approve_preview:{tid}")])
         rows.append([("🔗 Ссылка или аудиофайл", f"linkpick:{tid}"), ("🔁 Повторить поиск", f"act:restore_one:{tid}")])
-        rows.append([("🙈 Не восстанавливать", f"ignore:{tid}"), ("◀️ Назад", "menu:queue")])
+        if item.get("status") != "missing_cover":
+            rows.append([("🖼 Своя обложка", f"coverpick:{tid}"), ("🙈 Не восстанавливать", f"ignore:{tid}")])
+            rows.append([("◀️ Назад", "menu:queue")])
+        else:
+            rows.append([("🙈 Не восстанавливать", f"ignore:{tid}"), ("◀️ Назад", "menu:queue")])
         return "\n".join(lines), _kb(rows)
 
     def render_history(self) -> tuple[str, dict]:
@@ -1066,7 +1122,11 @@ class TelegramBotController:
         return text, _kb([[("◀️ Главное меню", "menu:home")]])
 
     def _clear_awaiting(self) -> None:
-        self._update_tg_state(lambda st: st.pop("awaiting_link_track_id", None) and None)
+        def _clean(st: dict) -> dict:
+            st.pop("awaiting_link_track_id", None)
+            st.pop("awaiting_cover_track_id", None)
+            return st
+        self._update_tg_state(_clean)
 
     def _start_yandex_login_flow(self) -> None:
         with self._login_lock:
@@ -1380,13 +1440,30 @@ class TelegramBotController:
 
     def _cb_link_pick(self, cb_id, msg_id, data):
         tid = base_id(data.split(":", 1)[1])
-        self._update_tg_state(lambda st: st.__setitem__("awaiting_link_track_id", tid))
+        def _set_link(st: dict) -> dict:
+            st["awaiting_link_track_id"] = tid
+            st.pop("awaiting_cover_track_id", None)
+            return st
+        self._update_tg_state(_set_link)
         text = (
-            f"Отправь ссылку (YouTube, SoundCloud, Bandcamp) или перешли аудиофайл (MP3/FLAC) "
+            f"Отправь ссылку (YouTube, SoundCloud, Bandcamp), аудиофайл (MP3/FLAC) или фото обложки "
             f"для трека ID <code>{html.escape(tid)}</code>.\n"
             "Если нужно пропустить проверку качества ссылки, допиши <code>force</code> после адреса."
         )
-        self._show(cb_id, msg_id, text, _kb([[("❌ Отмена", "menu:home")]]), "Жду ссылку или аудиофайл")
+        self._show(cb_id, msg_id, text, _kb([[("❌ Отмена", "menu:home")]]), "Жду ссылку, файл или обложку")
+
+    def _cb_cover_pick(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        def _set_cover(st: dict) -> dict:
+            st["awaiting_cover_track_id"] = tid
+            st.pop("awaiting_link_track_id", None)
+            return st
+        self._update_tg_state(_set_cover)
+        text = (
+            f"Отправь фото обложки (картинкой или файлом JPG/PNG/WebP) "
+            f"для трека ID <code>{html.escape(tid)}</code>."
+        )
+        self._show(cb_id, msg_id, text, _kb([[("❌ Отмена", "menu:home")]]), "Жду фото обложки")
 
     def _cb_ignore(self, cb_id, msg_id, data):
         from .pipeline import mutate_ledger_track
@@ -1757,6 +1834,25 @@ class TelegramBotController:
                 return str(doc["file_id"]), ext if ext in AUDIO_EXTS else ".mp3"
         return None
 
+    def _extract_image_attachment(self, message: dict) -> tuple[str, str] | None:
+        photos = message.get("photo")
+        if isinstance(photos, list) and photos:
+            best = max(
+                (p for p in photos if isinstance(p, dict) and p.get("file_id")),
+                key=lambda p: int(p.get("file_size") or (int(p.get("width") or 0) * int(p.get("height") or 0))),
+                default=None,
+            )
+            if best:
+                return str(best["file_id"]), ".jpg"
+        doc = message.get("document")
+        if isinstance(doc, dict) and doc.get("file_id"):
+            fname = str(doc.get("file_name") or "")
+            mime = str(doc.get("mime_type") or "").lower()
+            ext = Path(fname).suffix.lower() if fname else ""
+            if ext in IMAGE_EXTS or mime.startswith("image/"):
+                return str(doc["file_id"]), ext if ext in IMAGE_EXTS else ".jpg"
+        return None
+
     def handle_message(self, message: dict) -> None:
         chat_id = str((message.get("chat") or {}).get("id") or "")
         if chat_id != self.chat_id:
@@ -1764,6 +1860,78 @@ class TelegramBotController:
 
         known_ids = self._known_track_ids()
         known_filter = known_ids if known_ids else None
+
+        # 0. Photo or image document -> bind as release cover!
+        img_attachment = self._extract_image_attachment(message)
+        if img_attachment:
+            file_id, ext = img_attachment
+            st = self._tg_state()
+            awaiting_tid = str(st.get("awaiting_cover_track_id") or st.get("awaiting_link_track_id") or "")
+            caption = str(message.get("caption") or "")
+            reply_msg = message.get("reply_to_message") or {}
+            reply_text = str(reply_msg.get("text") or reply_msg.get("caption") or "")
+            tid = _extract_track_id_from_text(
+                caption,
+                default_track_id=awaiting_tid,
+                reply_text=reply_text,
+                known_ids=known_filter,
+            )
+            if not tid:
+                # Zero-click convenience: if exactly one stuck track is waiting for a cover, bind to it automatically.
+                missing_cover_tracks = [
+                    (t, it) for t, it in self._stuck_tracks() if it.get("status") == "missing_cover"
+                ]
+                if len(missing_cover_tracks) == 1:
+                    tid = missing_cover_tracks[0][0]
+            if not tid:
+                rows = [
+                    [(f"🖼 {_shorten((it.get('artist') or '') + ' – ' + (it.get('title') or t), 34)}", f"coverpick:{t}")]
+                    for t, it in self._stuck_tracks()[:6]
+                ]
+                rows.append([("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")])
+                self.api.send_message(
+                    self.chat_id,
+                    "Не понятно, к какому треку привязать эту обложку. "
+                    "Выбери трек ниже и отправь фото еще раз, либо ответь фото на сообщение с ID трека.",
+                    _kb(rows),
+                )
+                return
+            if known_filter is not None and tid not in known_filter:
+                self.api.send_message(
+                    self.chat_id,
+                    f"Трек ID <code>{html.escape(tid)}</code> не найден в каталоге или журнале восстановления.",
+                    _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]]),
+                )
+                return
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", tid)
+            saved = self.api.download_file(
+                file_id,
+                self.library_dir,
+                f"telegram_cover_{safe_id}",
+                default_ext=ext,
+                allowed_exts=IMAGE_EXTS,
+            )
+            if not saved:
+                self.api.send_message(
+                    self.chat_id,
+                    "Не удалось скачать картинку обложки из Telegram.",
+                    _kb([[("◀️ Главное меню", "menu:home")]]),
+                )
+                return
+            save_manual_cover(tid, saved, library_dir=self.library_dir)
+            self._clear_awaiting()
+            item = (self._ledger().get("tracks") or {}).get(tid) or {}
+            tname = f"{item.get('artist') or ''} – {item.get('title') or tid}".strip(" –")
+            self.api.send_message(
+                self.chat_id,
+                f"✅ Обложка принята для трека <b>{html.escape(tname)}</b> (ID <code>{html.escape(tid)}</code>).\n"
+                "Нажми кнопку ниже, чтобы собрать MP3 с этой обложкой и загрузить трек в плейлисты.",
+                _kb([
+                    [("▶️ Загрузить в плейлисты сейчас", f"act:apply_one:{tid}")],
+                    [("◀️ Главное меню", "menu:home")],
+                ]),
+            )
+            return
 
         # 1. Forwarded / uploaded audio file (MP3, FLAC, M4A, etc.)
         attachment = self._extract_audio_attachment(message)

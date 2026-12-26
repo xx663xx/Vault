@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Lock
 
 from .archive import now
-from .artwork import download_image, enrich_missing_metadata, resolve_artwork
+from .artwork import download_image, enrich_missing_metadata, prepare_local_cover, resolve_artwork
 from .exporter import base_id, is_upload, track_identity
 from .monitor import PROJECT, probe_track
 from .paths import CONFIG_FILE, YOUTUBE_COOKIES_FILE
@@ -72,15 +72,18 @@ def load_manual_sources(library_dir: Path) -> dict[str, dict]:
         if isinstance(value, str):
             url = value.strip()
             if url.startswith(("https://", "http://")):
-                parsed[tid] = {"url": url, "file": "", "cover_url": "", "skip_quality_check": False}
+                parsed[tid] = {"url": url, "file": "", "cover_url": "", "cover_file": "", "skip_quality_check": False}
         elif isinstance(value, dict):
             url = str(value.get("url") or "").strip()
             file_ref = str(value.get("file") or "").strip()
-            if url.startswith(("https://", "http://")) or file_ref:
+            cover_url = str(value.get("cover_url") or "").strip()
+            cover_file = str(value.get("cover_file") or "").strip()
+            if url.startswith(("https://", "http://")) or file_ref or cover_url or cover_file:
                 parsed[tid] = {
                     "url": url if url.startswith(("https://", "http://")) else "",
                     "file": file_ref,
-                    "cover_url": str(value.get("cover_url") or "").strip(),
+                    "cover_url": cover_url,
+                    "cover_file": cover_file,
                     "skip_quality_check": bool(value.get("skip_quality_check", False)),
                 }
     return parsed
@@ -442,7 +445,8 @@ def acquire_copy_source(
     source_url = ""
     fallback_thumb = ""
     fallback_is_yt = False
-    custom_cover_url = ""
+    custom_cover_url = (manual_entry.get("cover_url") or "") if manual_entry else ""
+    custom_cover_file = (manual_entry.get("cover_file") or "") if manual_entry else ""
 
     if library_dir.is_dir():
         local_sources = []
@@ -633,11 +637,22 @@ def acquire_copy_source(
         entry.update(status="missing_file", last_error="Локальный файл не найден, внешний поиск отключен.")
         return entry
 
-    # 3. Resolve best release artwork (manual cover -> Yandex -> local sidecar -> iTunes/Deezer -> source thumbnail).
+    # 3. Resolve best release artwork (manual cover file/URL -> Yandex -> local sidecar -> iTunes/Deezer -> source thumbnail).
     _stage("🎨 Подбираю обложку и собираю MP3…")
     artwork_path = None
     cover_source = ""
-    if custom_cover_url:
+    if custom_cover_file:
+        cpath = Path(custom_cover_file)
+        if not cpath.is_absolute():
+            cpath = Path(library_dir) / cpath
+        if cpath.is_file():
+            try:
+                artwork_path = prepare_local_cover(cpath, output_dir / "covers")
+                cover_source = "manual_cover_file"
+            except Exception as exc:
+                logger.warning("Не удалось использовать ручную обложку %s: %s", cpath, exc)
+                artwork_path = None
+    if artwork_path is None and custom_cover_url:
         try:
             artwork_path = download_image(custom_cover_url, output_dir / "covers", crop_square=False)
             cover_source = "manual_cover"
@@ -893,7 +908,7 @@ def _dir_signature(directory: Path) -> str:
 
 
 def _manual_entry_signature(manual_entry: dict | None, library_dir: Path) -> str:
-    """Per-track manual source signature so adding a link/file for track A only resets cooldown for track A."""
+    """Per-track manual source signature so adding a link/file/cover for track A only resets cooldown for track A."""
     if not manual_entry:
         return ""
     file_part = ""
@@ -902,10 +917,17 @@ def _manual_entry_signature(manual_entry: dict | None, library_dir: Path) -> str
         if not f.is_absolute():
             f = Path(library_dir) / f
         file_part = f"{manual_entry['file']}:{_file_signature(f)}"
+    cover_part = ""
+    if manual_entry.get("cover_file"):
+        cf = Path(manual_entry["cover_file"])
+        if not cf.is_absolute():
+            cf = Path(library_dir) / cf
+        cover_part = f"{manual_entry['cover_file']}:{_file_signature(cf)}"
     return "|".join([
         str(manual_entry.get("url") or ""),
         file_part,
         str(manual_entry.get("cover_url") or ""),
+        cover_part,
         "1" if manual_entry.get("skip_quality_check") else "0",
     ])
 
@@ -977,9 +999,10 @@ def _cleanup_track_artifacts(output_dir: Path, entry: dict, *, library_dir: Path
         lib = Path(library_dir)
         remove_manual_source(tid, lib)
         if lib.is_dir():
-            for tg_file in lib.glob(f"telegram_{safe_id}.*"):
-                if tg_file.is_file():
-                    tg_file.unlink(missing_ok=True)
+            for pattern in (f"telegram_{safe_id}.*", f"telegram_cover_{safe_id}.*"):
+                for tg_file in lib.glob(pattern):
+                    if tg_file.is_file():
+                        tg_file.unlink(missing_ok=True)
     entry["cleaned_up_at"] = now()
 
 
@@ -1019,7 +1042,7 @@ def cleanup_orphaned_artifacts(output_dir: Path, library_dir: Path, ledger: dict
         for path in lib.glob("telegram_*.*"):
             if not path.is_file():
                 continue
-            stem = path.stem[len("telegram_"):]
+            stem = path.stem[len("telegram_cover_"):] if path.stem.startswith("telegram_cover_") else path.stem[len("telegram_"):]
             if stem in done_ids:
                 try:
                     path.unlink()
@@ -1041,7 +1064,7 @@ def cleanup_orphaned_artifacts(output_dir: Path, library_dir: Path, ledger: dict
                     data.pop(key, None)
                     removed["manual_entries"] += 1
                     continue
-                if isinstance(val, dict) and val.get("file") and not val.get("url"):
+                if isinstance(val, dict) and val.get("file") and not val.get("url") and not val.get("cover_file"):
                     fpath = Path(val["file"])
                     if not fpath.is_absolute():
                         fpath = lib / fpath

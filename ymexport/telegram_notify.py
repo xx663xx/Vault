@@ -221,11 +221,17 @@ def _stuck_alert_markup(stuck_items: list[tuple[str, dict]]) -> dict | None:
         return None
     rows = []
     if len(stuck_items) == 1:
-        tid, _ = stuck_items[0]
-        rows.append([
-            {"text": "🔗 Ссылка или файл", "callback_data": f"linkpick:{tid}"},
-            {"text": "🔁 Повторить", "callback_data": f"act:restore_one:{tid}"},
-        ])
+        tid, item = stuck_items[0]
+        if item.get("status") == "missing_cover":
+            rows.append([
+                {"text": "🖼 Отправить обложку", "callback_data": f"coverpick:{tid}"},
+                {"text": "🔁 Повторить", "callback_data": f"act:restore_one:{tid}"},
+            ])
+        else:
+            rows.append([
+                {"text": "🔗 Ссылка или файл", "callback_data": f"linkpick:{tid}"},
+                {"text": "🔁 Повторить", "callback_data": f"act:restore_one:{tid}"},
+            ])
         rows.append([
             {"text": "🙈 Не восстанавливать", "callback_data": f"ignore:{tid}"},
         ])

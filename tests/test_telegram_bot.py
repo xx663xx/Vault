@@ -58,10 +58,10 @@ class FakeTgApi:
         self.audios.append((str(chat_id), Path(audio_path), kwargs))
         return True
 
-    def download_file(self, file_id, dest_dir, filename_stem, default_ext=".mp3"):
+    def download_file(self, file_id, dest_dir, filename_stem, default_ext=".mp3", **kwargs):
         dest_dir.mkdir(parents=True, exist_ok=True)
         p = dest_dir / f"{filename_stem}{default_ext}"
-        p.write_bytes(b"ID3audio")
+        p.write_bytes(b"\xff\xd8\xff" if default_ext in (".jpg", ".jpeg") else b"ID3audio")
         return p
 
 
@@ -132,6 +132,65 @@ class TelegramBotTests(unittest.TestCase):
             manual = load_manual_sources(root / "lib")
             self.assertIn("777001", manual)
             self.assertNotIn("2024", manual)
+
+    def test_photo_cover_auto_binds_to_single_missing_cover_track_and_preserves_audio_source(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qdir = root / "queue"
+            lib = root / "lib"
+            qdir.mkdir()
+            (root / "state.json").write_text(json.dumps({
+                "account_uid": "42",
+                "tracks": {
+                    "131681700": {"status": "unavailable", "metadata": {"title": "THE TRUTH", "artists": ["BERRYMANE"]}},
+                },
+            }), encoding="utf-8")
+            (qdir / "restore-state.json").write_text(json.dumps({
+                "schema": 1,
+                "account_uid": "42",
+                "tracks": {
+                    "131681700": {
+                        "source_track_id": "131681700",
+                        "artist": "BERRYMANE",
+                        "title": "THE TRUTH",
+                        "status": "missing_cover",
+                        "last_error": "Не удалось найти обложку исходного релиза.",
+                    }
+                },
+            }), encoding="utf-8")
+            lib.mkdir()
+            (lib / "manual-sources.json").write_text(
+                json.dumps({"131681700": "https://soundcloud.com/berry/truth"}), encoding="utf-8"
+            )
+
+            api = FakeTgApi()
+            ctrl = TelegramBotController(
+                api, "555",
+                config_path=root / "cfg.json",
+                state_path=root / "state.json",
+                queue_dir=qdir,
+                library_dir=lib,
+                tg_state_path=root / "tg.json",
+                token_path=root / "tok.json",
+                sched_status_path=root / "sched.json",
+            )
+            # Track card shows 'Отправить обложку' button for missing_cover status.
+            _, card_kb = ctrl.render_track_card("131681700")
+            cbs = [b["callback_data"] for row in card_kb["inline_keyboard"] for b in row]
+            self.assertIn("coverpick:131681700", cbs)
+
+            # User sends photo directly without tapping any button -> auto-binds to the single missing_cover track!
+            ctrl.handle_message({
+                "chat": {"id": 555},
+                "photo": [
+                    {"file_id": "small", "width": 100, "height": 100, "file_size": 5000},
+                    {"file_id": "large", "width": 1000, "height": 1000, "file_size": 80000},
+                ],
+            })
+            manual = load_manual_sources(lib)
+            self.assertEqual(manual["131681700"]["url"], "https://soundcloud.com/berry/truth")
+            self.assertTrue(Path(manual["131681700"]["cover_file"]).is_file())
+            self.assertIn("Обложка принята", api.sent[-1][1])
 
     def test_approve_preview_prefers_original_source_file_over_192k_preview(self):
         with TemporaryDirectory() as tmp:

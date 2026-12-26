@@ -70,6 +70,20 @@ def _normalize_image_bytes(data: bytes, *, crop_square: bool = False) -> tuple[b
         return buf.getvalue(), ".jpg"
 
 
+def prepare_local_cover(src_path: Path, directory: Path) -> Path:
+    """Validate and normalize a user-supplied local cover image (JPEG/PNG/WebP) into covers_dir."""
+    path = Path(src_path)
+    data = path.read_bytes()
+    if not data or len(data) > MAX_COVER_BYTES:
+        raise ValueError("Размер файла обложки недопустим (максимум 5 МБ).")
+    normalized, suffix = _normalize_image_bytes(data, crop_square=False)
+    key = sha256(normalized).hexdigest()
+    target = Path(directory) / (key + suffix)
+    if not target.is_file():
+        private_write(target, normalized)
+    return target
+
+
 def download_image(url: str, directory: Path, *, crop_square: bool = False) -> Path:
     _validate_public_https_url(url)
     key = sha256((url + ("#sq" if crop_square else "")).encode("utf-8")).hexdigest()
