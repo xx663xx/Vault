@@ -394,14 +394,25 @@ class InteractiveFeaturesTests(unittest.TestCase):
             ctrl.process_updates([{"update_id": 10, "message": {"chat": {"id": 555}, "text": "/start"}}])
             self.assertEqual(len(api.sent), before_sent)
 
-            # 5. Old gray tracks screen renders track 777 as inline button.
+            # 5. Previously unavailable tracks screen renders track 777 as inline button.
             ctrl.process_updates([
                 {"update_id": 11, "callback_query": {"id": "c6", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray:0"}},
             ])
             last_text, last_kb = api.edited[-1][2], api.edited[-1][3]
-            self.assertIn("Старые серые треки", last_text)
+            self.assertIn("Ранее пропавшие треки", last_text)
             callbacks = [btn["callback_data"] for row in last_kb["inline_keyboard"] for btn in row]
             self.assertIn("graypick:777", callbacks)
+
+            # 6. Home screen shows last-run summary without timezone suffix on schedule time.
+            (root / "last-run.json").write_text(json.dumps({
+                "updated_at": "2026-12-26T09:03:15+00:00",
+                "counts": {"present": 2917, "unavailable": 30},
+                "new_events": 0,
+            }), encoding="utf-8")
+            home_text, _ = ctrl.render_home()
+            self.assertIn("2 917", home_text)
+            self.assertIn("Расписание: <b>20:00</b>", home_text)
+            self.assertNotIn("Восстановлено:", home_text)
 
     def test_poll_once_skips_cleanly_when_live_bot_holds_lock(self):
         from ymexport.platform_utils import file_lock

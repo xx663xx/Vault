@@ -267,7 +267,7 @@ def main(argv=None):
                 from .telegram_notify import notify_critical_error
                 notify_critical_error(
                     'token_expired',
-                    'Токен Яндекс Музыки больше не действует – нужно заново войти в аккаунт.\n'
+                    'Нужно заново войти в аккаунт Яндекс Музыки, потому что старый токен перестал работать.\n'
                     'Открой Vault.command / Vault.cmd (пункт «Войти в Яндекс Музыку») '
                     'или выполни в терминале: python3 -m ymexport login',
                 )

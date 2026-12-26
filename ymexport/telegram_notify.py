@@ -137,7 +137,7 @@ def build_delta_message(ledger: dict, prev_state: dict) -> tuple[str | None, dic
         elif cur["status"] in QUEUE_ALERT_STATUSES:
             if prev.get("status") != cur["status"] or prev.get("reason") != cur["reason"]:
                 reason = html.escape(cur["reason"])
-                stuck_lines.append(f"• {label} – {reason} (ID <code>{html.escape(tid)}</code>)")
+                stuck_lines.append(f"• {label} (ID <code>{html.escape(tid)}</code>)\n  <i>{reason}</i>")
 
     next_state = {**prev_state, "schema": 1, "tracks": next_tracks, "updated_at": now()}
     if not (restored_lines or upgraded_lines or stuck_lines):
@@ -235,7 +235,7 @@ def notify_critical_error(
                 return False
         except ValueError:
             pass
-    text = f"<b>Яндекс Музыка – нужна проверка</b>\n{html.escape(message)}"
+    text = f"<b>⚠️ Требуется внимание</b>\n{html.escape(message)}"
     if sender(creds[0], creds[1], text):
         alerts = dict(state.get("critical_alerts") or {})
         alerts[kind] = current.isoformat()

@@ -114,7 +114,7 @@ class TelegramApi:
                 {"command": "settings", "description": "Настройки Vault"},
                 {"command": "status", "description": "Статус каталога и очереди"},
                 {"command": "update", "description": "Обновить каталог и восстановить треки"},
-                {"command": "gray", "description": "Старые серые треки в медиатеке"},
+                {"command": "gray", "description": "Ранее пропавшие треки"},
                 {"command": "help", "description": "Краткая справка"},
             ]
         }))
@@ -263,26 +263,54 @@ class TelegramBotController:
             code = exc.code if isinstance(exc.code, int) else 1
             return (code == 0), ("Готово." if code == 0 else "Не удалось выполнить восстановление. Проверь токен и каталог.")
 
+    def _last_run(self) -> dict:
+        return _read_json(self.state_path.parent / "last-run.json")
+
+    def _format_short_dt(self, iso_value: str | None) -> str:
+        if not iso_value:
+            return "еще не запускалась"
+        from datetime import datetime
+        try:
+            tz, _ = configured_timezone(self.config_path)
+            return datetime.fromisoformat(iso_value).astimezone(tz).strftime("%d.%m в %H:%M")
+        except (ValueError, TypeError):
+            return str(iso_value)[:16]
+
     def render_home(self) -> tuple[str, dict]:
         cfg = self._cfg()
         token_ok = self.token_path.is_file() and bool(_read_json(self.token_path).get("access_token"))
-        _, tz_label = configured_timezone(self.config_path)
-        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d} ({tz_label})"
-        ledger = self._ledger()
-        tracks = (ledger.get("tracks") or {}).values()
-        restored = sum(1 for t in tracks if t.get("status") == "restored")
-        queued = sum(1 for t in tracks if t.get("status") not in ("restored", "available_again"))
-        lines = [
-            "<b>Vault – Яндекс Музыка</b>",
-            f"Токен Яндекса: <b>{'подключен' if token_ok else 'нужен вход'}</b>",
-            f"Автовосстановление: <b>{_on_off(bool(cfg.get('auto_restore_real_playlists')))}</b>",
-            f"Расписание: <b>{html.escape(sched)}</b>",
-            f"Восстановлено: <b>{restored}</b> · В очереди: <b>{queued}</b>",
-        ]
+        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
+        last_run = self._last_run()
+        counts = last_run.get("counts") or {}
+        present = counts.get("present")
+        new_events = int(last_run.get("new_events") or 0)
+        stuck_count = len(self._stuck_tracks())
+
+        lines = ["<b>Vault</b>", ""]
+        if not token_ok:
+            lines.append("⚠️ Нужен вход в Яндекс Музыку (запусти <code>python3 -m ymexport login</code>)")
+            lines.append("")
+        if last_run.get("updated_at"):
+            checked = self._format_short_dt(last_run.get("updated_at"))
+            lines.append(f"Последняя проверка: <b>{html.escape(checked)}</b>")
+            if isinstance(present, int):
+                present_str = f"{present:,}".replace(",", " ")
+                lines.append(f"Треков в медиатеке: <b>{present_str}</b>")
+            if new_events:
+                lines.append(f"Новых изменений за прогон: <b>{new_events}</b>")
+        else:
+            lines.append("Последняя проверка: <b>еще не запускалась</b>")
+        if stuck_count:
+            lines.append(f"В очереди на восстановление: <b>{stuck_count}</b>")
+        else:
+            lines.append("Очередь восстановления: <b>пуста</b>")
+        lines.append("")
+        lines.append(f"Автовосстановление: <b>{_on_off(bool(cfg.get('auto_restore_real_playlists')))}</b>")
+        lines.append(f"Расписание: <b>{html.escape(sched)}</b>")
         kb = _kb([
             [("🔄 Обновить сейчас", "act:update"), ("📊 Статус", "menu:status")],
-            [("⚙️ Настройки", "menu:settings"), ("🔗 Добавить ссылку", "menu:links")],
-            [("🔍 Старые серые", "gray:0"), ("❓ Помощь", "menu:help")],
+            [("⚙️ Настройки", "menu:settings"), ("🔗 Загрузить по ссылке", "menu:links")],
+            [("📂 Ранее пропавшие", "gray:0"), ("❓ Помощь", "menu:help")],
         ])
         return "\n".join(lines), kb
 
@@ -295,7 +323,7 @@ class TelegramBotController:
         retry_days = int(cfg.get("retry_not_found_days", 3))
         text = (
             "<b>⚙️ Настройки Vault</b>\n"
-            "Нажимай на кнопки ниже – все изменения сразу сохраняются в <code>restore-config.json</code>."
+            "Все изменения сразу сохраняются в <code>restore-config.json</code>."
         )
         kb = _kb([
             [(f"Автовосстановление: {_on_off(bool(cfg.get('auto_restore_real_playlists')))}", "set:toggle:auto_restore_real_playlists")],
@@ -341,16 +369,23 @@ class TelegramBotController:
         ]
 
     def render_status(self) -> tuple[str, dict]:
-        ledger = self._ledger()
-        tracks = (ledger.get("tracks") or {})
-        restored = sum(1 for t in tracks.values() if t.get("status") == "restored")
+        last_run = self._last_run()
+        counts = last_run.get("counts") or {}
         stuck = self._stuck_tracks()
-        lines = [
-            "<b>📊 Статус восстановления</b>",
-            f"Восстановлено: <b>{restored}</b> · В очереди: <b>{len(stuck)}</b>",
-        ]
+        lines = ["<b>📊 Статус</b>", ""]
+        if last_run.get("updated_at"):
+            lines.append(f"Последняя проверка: <b>{html.escape(self._format_short_dt(last_run.get('updated_at')))}</b>")
+            if isinstance(counts.get("present"), int):
+                lines.append(f"Доступно треков: <b>{counts['present']:,}</b>".replace(",", " "))
+            if isinstance(counts.get("unavailable"), int):
+                lines.append(f"Недоступно в каталоге: <b>{counts['unavailable']}</b>")
+            if int(last_run.get("warnings") or 0):
+                lines.append(f"Предупреждений при сверке: <b>{last_run['warnings']}</b>")
+        else:
+            lines.append("Каталог еще не проверялся.")
+        lines.append("")
         if stuck:
-            lines.append("")
+            lines.append(f"<b>Ждут восстановления ({len(stuck)}):</b>")
             for tid, item in stuck[:8]:
                 name = _shorten(f"{item.get('artist') or ''} – {item.get('title') or tid}", 55)
                 err = _shorten(item.get("last_error") or item.get("status") or "", 60)
@@ -358,9 +393,9 @@ class TelegramBotController:
             if len(stuck) > 8:
                 lines.append(f"…и еще {len(stuck) - 8}")
         else:
-            lines.append("Активная очередь пуста.")
+            lines.append("В очереди на восстановление треков нет.")
         kb = _kb([
-            [("▶️ Восстановить очередь", "act:restore"), ("🔗 Добавить ссылку", "menu:links")],
+            [("▶️ Повторить очередь", "act:restore"), ("🔗 Загрузить по ссылке", "menu:links")],
             [("◀️ Главное меню", "menu:home")],
         ])
         return "\n".join(lines), kb
@@ -373,10 +408,13 @@ class TelegramBotController:
             rows.append([(f"🔗 {label}", f"linkpick:{tid}")])
         rows.append([("◀️ Главное меню", "menu:home")])
         text = (
-            "<b>🔗 Добавить ручную ссылку</b>\n"
-            "Выбери трек кнопкой ниже или просто отправь в чат сообщение вида:\n"
+            "<b>🔗 Загрузить трек по своей ссылке</b>\n\n"
+            "Если программа сама не нашла редкий трек или отсеяла копию из-за плохого качества звука, "
+            "можешь скинуть свою ссылку на него (YouTube, SoundCloud или Bandcamp). "
+            "Vault сам скачает аудио, приклеит оригинальные название и обложку из Яндекса и вернет трек в твои плейлисты.\n\n"
+            "Выбери трек из списка ниже либо отправь сообщение вида:\n"
             "<code>153192906 https://soundcloud.com/...</code>\n"
-            "Чтобы пропустить проверку качества звука, добавь в конце <code>force</code>."
+            "Если хочешь загрузить трек без проверки качества, допиши в конце <code>force</code>."
         )
         return text, _kb(rows)
 
@@ -387,7 +425,7 @@ class TelegramBotController:
             return "Каталог еще не собран. Сначала нажми «Обновить сейчас».", _kb([[("◀️ Главное меню", "menu:home")]])
         items = list_existing_unavailable(state)
         if not items:
-            return "Старых серых треков в каталоге не найдено.", _kb([[("◀️ Главное меню", "menu:home")]])
+            return "Ранее пропавших треков в медиатеке не найдено.", _kb([[("◀️ Главное меню", "menu:home")]])
         per_page = 6
         total_pages = max(1, (len(items) + per_page - 1) // per_page)
         page = max(0, min(page, total_pages - 1))
@@ -405,21 +443,27 @@ class TelegramBotController:
             rows.append(nav)
         rows.append([("◀️ Главное меню", "menu:home")])
         text = (
-            f"<b>🔍 Старые серые треки ({len(items)})</b> · стр. {page + 1}/{total_pages}\n"
-            "Нажми на любой трек, чтобы попробовать восстановить его."
+            f"<b>📂 Ранее пропавшие треки ({len(items)})</b> · стр. {page + 1}/{total_pages}\n"
+            "Это треки, которые уже были недоступны в твоей медиатеке до установки Vault. "
+            "Нажми на любой, чтобы попробовать восстановить его."
         )
         return text, _kb(rows)
 
     def render_help(self) -> tuple[str, dict]:
         text = (
-            "<b>❓ Как пользоваться ботом</b>\n"
-            "• <b>⚙️ Настройки</b> – включить автовосстановление, выбрать время, часовой пояс и YouTube cookies.\n"
-            "• <b>🔄 Обновить сейчас</b> – проверить медиатеку и восстановить пропавшие треки.\n"
-            "• <b>🔗 Добавить ссылку</b> – привязать ссылку с SoundCloud, YouTube или Bandcamp к треку. "
-            "Можно также просто ответить ссылкой на уведомление бота или написать <code>ID https://...</code>.\n"
-            "• <b>🔍 Старые серые</b> – восстановить треки, которые были недоступны еще до установки Vault.\n\n"
-            "Если нужно обновить токен Яндекс Музыки, запусти на компьютере <code>Vault.command</code> / <code>Vault.cmd</code> "
-            "или <code>python3 -m ymexport login</code>."
+            "<b>❓ Справка</b>\n\n"
+            "<b>🔄 Обновить сейчас</b>\n"
+            "Проверяет твою медиатеку в Яндекс Музыке и запускает восстановление новых пропавших треков.\n\n"
+            "<b>⚙️ Настройки</b>\n"
+            "Включение автовосстановления, время ежедневного запуска, часовой пояс и браузер для cookies YouTube.\n\n"
+            "<b>🔗 Загрузить по ссылке</b>\n"
+            "Ручная помощь для редких треков. Если программа сама не нашла трек или забраковала его по качеству, "
+            "отправь ссылку с YouTube, SoundCloud или Bandcamp (ответом на уведомление бота или в формате <code>ID ссылка</code>). "
+            "Vault скачает запись, подставит обложку и теги из Яндекса и загрузит трек в твои плейлисты.\n\n"
+            "<b>📂 Ранее пропавшие</b>\n"
+            "Показывает треки, которые стали недоступны еще до установки программы, и позволяет точечно восстановить любой из них.\n\n"
+            "Если понадобится заново войти в Яндекс Музыку, открой на компьютере <code>Vault.command</code> или <code>Vault.cmd</code> "
+            "(либо выполни <code>python3 -m ymexport login</code>)."
         )
         return text, _kb([[("◀️ Главное меню", "menu:home")]])
 
@@ -473,10 +517,10 @@ class TelegramBotController:
             track = (self._catalog_state().get("tracks") or {}).get(tid) or {}
             meta = track.get("metadata") or {}
             label = f"{', '.join(meta.get('artists') or [])} – {meta.get('title') or tid}".strip(" –")
-            text = f"<b>Восстановить старый серый трек?</b>\n{html.escape(label)}\nID: <code>{html.escape(tid)}</code>"
+            text = f"<b>Восстановить трек?</b>\n{html.escape(label)}\nID: <code>{html.escape(tid)}</code>"
             kb = _kb([
                 [("▶️ Восстановить сейчас", f"act:restore_one:{tid}")],
-                [("🔗 Указать свою ссылку", f"linkpick:{tid}")],
+                [("🔗 Загрузить по своей ссылке", f"linkpick:{tid}")],
                 [("◀️ К списку", "gray:0")],
             ])
             show(text, kb)

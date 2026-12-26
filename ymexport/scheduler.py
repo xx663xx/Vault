@@ -76,8 +76,8 @@ def _maybe_notify_failure(
     if last_notified and (current - last_notified).total_seconds() < NOTIFY_COOLDOWN_SECONDS:
         return status
     msg = (
-        'Токен Яндекс Музыки больше не действует – нужно заново войти в аккаунт '
-        '(открой Vault.command / Vault.cmd или выполни: python3 -m ymexport login).'
+        'Нужно заново войти в аккаунт Яндекс Музыки, потому что старый токен перестал работать. '
+        'Открой Vault.command / Vault.cmd или выполни: python3 -m ymexport login'
         if token_expired
         else f'Мониторинг музыки не смог обновиться {failures} раз подряд. Проверь data/monitoring/scheduled-run.log.'
     )

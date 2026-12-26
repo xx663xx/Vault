@@ -114,7 +114,7 @@ def _telegram_menu() -> None:
         print("\n--- Telegram-бот ---")
         print(f"Статус: {'подключен' if has_creds else 'не настроен'} | Уведомления: {_on_off(bool(cfg.get('telegram_enabled')))}")
         print("1. Подключить бота (вставить токен от @BotFather)")
-        print("2. Запустить бота в фоне постоянно (автозапуск ОС – кнопки работают всегда)")
+        print("2. Запустить бота в фоне постоянно (автозапуск ОС, кнопки работают всегда)")
         print("3. Остановить и удалить фонового бота из автозапуска")
         print("4. Запустить бота в этом окне терминала (до Ctrl+C)")
         print("5. Отправить главное меню с кнопками в Telegram (тест)")
@@ -146,20 +146,20 @@ def _gray_tracks_menu() -> None:
     state = _read_json(STATE_FILE)
     items = list_existing_unavailable(state)
     if not items:
-        print("Старых серых треков в каталоге не найдено.")
+        print("Ранее пропавших треков в каталоге не найдено.")
         return
-    print(f"\nНайдено старых серых треков: {len(items)}")
+    print(f"\nНайдено ранее пропавших треков: {len(items)}")
     for idx, tr in enumerate(items[:20], 1):
         pls = ", ".join(list(tr["memberships"].values())[:2])
         print(f"  {idx}. [{tr['track_id']}] {tr['artist']} – {tr['title']} ({pls})")
     if len(items) > 20:
         print(f"  …и еще {len(items) - 20} (полный список: python3 -m ymexport restore --list-existing-unavailable)")
-    print("\nВведи номер трека (или ID), чтобы восстановить его, 'all' – попробовать все, либо Enter – назад.")
+    print("\nВведи номер трека или его ID для восстановления, 'all' для всех сразу, либо Enter для возврата.")
     choice = input("Выбор: ").strip()
     if not choice:
         return
     if choice.lower() == "all":
-        confirm = input("Восстановить все старые серые треки в реальные плейлисты? [д/Н]: ").strip().lower()
+        confirm = input("Восстановить все ранее пропавшие треки в реальные плейлисты? [д/Н]: ").strip().lower()
         if confirm in ("д", "да", "y", "yes"):
             restore_main(["--apply", "--include-existing-unavailable", "--force-retry"])
         return
@@ -198,25 +198,26 @@ def run_interactive_menu() -> int:
         cfg = load_restore_config(CONFIG_FILE)
         token_ok = TOKEN_FILE.is_file() and bool(_read_json(TOKEN_FILE).get("access_token"))
         tg_ok = TELEGRAM_CREDS_FILE.is_file()
-        _, tz_label = configured_timezone(CONFIG_FILE)
-        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d} ({tz_label})"
+        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
         ledger = _read_json(RESTORE_QUEUE_DIR / "restore-state.json")
         tracks = (ledger.get("tracks") or {}).values()
-        restored = sum(1 for t in tracks if t.get("status") == "restored")
         queued = sum(1 for t in tracks if t.get("status") not in ("restored", "available_again"))
+        last_run = _read_json(STATE_FILE.parent / "last-run.json")
+        present = (last_run.get("counts") or {}).get("present")
 
         print("\n========================================")
-        print("  Vault – Яндекс Музыка")
+        print("  Vault (Яндекс Музыка)")
         print("========================================")
         print(f"  Токен Яндекса: {'подключен' if token_ok else 'НЕ НАСТРОЕН (выбери пункт 3)'}")
         print(f"  Автовосстановление: {_on_off(bool(cfg.get('auto_restore_real_playlists')))} | Расписание: {sched}")
-        print(f"  Telegram-бот: {'подключен' if tg_ok else 'не настроен'} | Восстановлено: {restored}, в очереди: {queued}")
+        med_str = f"Треков: {present} | " if isinstance(present, int) else ""
+        print(f"  {med_str}В очереди: {queued} | Telegram-бот: {'подключен' if tg_ok else 'не настроен'}")
         print("----------------------------------------")
         print("  1. Обновить каталог и запустить восстановление")
         print("  2. Настройки")
         print("  3. Войти в Яндекс Музыку (получить / обновить токен)")
         print("  4. Telegram-бот (подключить / запустить меню с кнопками)")
-        print("  5. Старые серые треки (посмотреть / восстановить)")
+        print("  5. Ранее пропавшие треки (посмотреть / восстановить)")
         print("  6. Фоновый автозапуск (установить / удалить расписание)")
         print("  7. Повторить восстановление очереди сейчас")
         print("  8. Проверить систему (doctor)")
