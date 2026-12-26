@@ -334,7 +334,8 @@ def main(argv=None):
             raise ApiError('Файл каталога еще не создан. Сначала обнови каталог: python3 -m ymexport update')
         state_data = json.loads(args.state.read_text(encoding='utf-8'))
         if args.list_existing_unavailable:
-            existing = list_existing_unavailable(state_data)
+            ledger = load_ledger(args.output, state_data['account_uid'])
+            existing = list_existing_unavailable(state_data, ledger=ledger)
             print(json.dumps({'count': len(existing), 'tracks': existing}, ensure_ascii=False, indent=2))
             return 0
         if args.status:

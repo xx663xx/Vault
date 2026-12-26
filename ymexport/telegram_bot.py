@@ -669,7 +669,7 @@ class TelegramBotController:
         state = self._catalog_state()
         if not state:
             return "Каталог еще не собран. Сначала нажми «Проверить сейчас».", _kb([[("◀️ Главное меню", "menu:home")]])
-        items = list_existing_unavailable(state)
+        items = list_existing_unavailable(state, ledger=self._ledger())
         if not items:
             return "Ранее пропавших треков в медиатеке не найдено.", _kb([[("◀️ Главное меню", "menu:home")]])
         per_page = 6
@@ -833,7 +833,7 @@ class TelegramBotController:
             kb = _kb([
                 [("▶️ Восстановить сейчас", f"act:restore_one:{tid}")],
                 [("🔗 Ссылка или аудиофайл", f"linkpick:{tid}")],
-                [("◀️ К списку", "gray:0")],
+                [("🙈 Скрыть из списка", f"ignore:{tid}"), ("◀️ К списку", "gray:0")],
             ])
             show(text, kb)
         elif data.startswith("linkpick:"):
@@ -850,20 +850,31 @@ class TelegramBotController:
         elif data.startswith("ignore:"):
             tid = base_id(data.split(":", 1)[1])
             ledger = self._ledger()
+            if not ledger.get("account_uid"):
+                ledger["account_uid"] = str(self._catalog_state().get("account_uid") or "")
+                ledger.setdefault("schema", 1)
+                ledger.setdefault("test_runs", {})
             tracks = ledger.setdefault("tracks", {})
             entry = tracks.get(tid)
-            if entry is not None:
-                entry["status"] = "ignored"
-                entry["ignored_at"] = now()
-                preview = entry.get("preview_file")
-                if preview:
-                    Path(preview).unlink(missing_ok=True)
-                    entry["preview_file"] = ""
-                self._save_ledger(ledger)
+            if entry is None:
+                cat_meta = ((self._catalog_state().get("tracks") or {}).get(tid) or {}).get("metadata") or {}
+                entry = {
+                    "source_track_id": tid,
+                    "title": cat_meta.get("title") or tid,
+                    "artist": ", ".join(cat_meta.get("artists") or []),
+                }
+                tracks[tid] = entry
+            entry["status"] = "ignored"
+            entry["ignored_at"] = now()
+            preview = entry.get("preview_file")
+            if preview:
+                Path(preview).unlink(missing_ok=True)
+                entry["preview_file"] = ""
+            self._save_ledger(ledger)
             show(
-                f"Трек ID <code>{html.escape(tid)}</code> убран из очереди и больше не будет предлагаться.",
-                _kb([[("↩️ Вернуть в очередь", f"unignore:{tid}"), ("◀️ Главное меню", "menu:home")]]),
-                "Трек пропущен",
+                f"Трек ID <code>{html.escape(tid)}</code> скрыт и больше не будет предлагаться.",
+                _kb([[("↩️ Вернуть", f"unignore:{tid}"), ("◀️ Главное меню", "menu:home")]]),
+                "Трек скрыт",
             )
         elif data.startswith("unignore:"):
             tid = base_id(data.split(":", 1)[1])

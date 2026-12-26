@@ -153,7 +153,7 @@ def _gray_tracks_menu() -> None:
         print("Каталог еще не собран. Сначала выполни пункт 1 (Обновить каталог).")
         return
     state = _read_json(STATE_FILE)
-    items = list_existing_unavailable(state)
+    items = list_existing_unavailable(state, ledger=_read_json(RESTORE_QUEUE_DIR / "restore-state.json"))
     if not items:
         print("Ранее пропавших треков в каталоге не найдено.")
         return

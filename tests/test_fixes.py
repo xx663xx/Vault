@@ -571,3 +571,51 @@ class InteractiveFeaturesTests(unittest.TestCase):
                 report = run_restore_pipeline(state, lib, out, client, apply_writes=True, allow_external=False, notify=lambda *_: None)
             self.assertEqual(report["counts"], {"ignored": 1, "restored": 1})
             self.assertEqual(client.upload_calls, 1)
+
+    def test_existing_unavailable_filters_manual_ugc_copies_but_keeps_different_versions(self):
+        from ymexport.pipeline import list_existing_unavailable
+
+        state = {
+            "account_uid": "42",
+            "tracks": {
+                # 1. Unavailable track that user already manually uploaded as UGC (with translit filename & truncated tag)
+                "100": {
+                    "status": "unavailable",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
+                    "metadata": {"title": "Тулула", "artists": ["Чинана"], "album": "Alb"},
+                },
+                "ugc-100": {
+                    "status": "present",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [2]}},
+                    "metadata": {
+                        "title": "Тула",
+                        "artists": ["Чинана"],
+                        "filename": "Chinana - Tulula (mp3cut.net).mp3",
+                        "is_upload": True,
+                    },
+                },
+                # 2. Unavailable remix must NOT be falsely matched against official non-remix original
+                "200": {
+                    "status": "unavailable",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [3]}},
+                    "metadata": {"title": "Он мой plug", "version": "Club Remix", "artists": ["ArtistA", "ArtistB"]},
+                },
+                "201": {
+                    "status": "present",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [4]}},
+                    "metadata": {"title": "Он мой plug", "version": "", "artists": ["ArtistA", "ArtistC"]},
+                },
+                # 3. Unavailable track with no copy anywhere -> must stay in list
+                "300": {
+                    "status": "unavailable",
+                    "memberships": {"likes": {"title": "Мне нравится", "positions": [5]}},
+                    "metadata": {"title": "Rare Song", "artists": ["Nobody"]},
+                },
+            },
+            "events": [],
+        }
+        items = list_existing_unavailable(state)
+        ids = {t["track_id"] for t in items}
+        self.assertNotIn("100", ids)
+        self.assertIn("200", ids)
+        self.assertIn("300", ids)

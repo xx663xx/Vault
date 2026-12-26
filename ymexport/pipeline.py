@@ -963,24 +963,149 @@ def build_track_entry(state: dict, track_id: str, event: dict, existing: dict | 
     return entry
 
 
-def list_existing_unavailable(state: dict) -> list[dict]:
-    """Return currently unavailable tracks that were already gray before monitoring started (no loss event)."""
+_RU_TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z",
+    "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p",
+    "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts", "ч": "ch",
+    "ш": "sh", "щ": "shch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+})
+
+
+def _translit_norm(value: str) -> str:
+    from .matching import normalize
+    return normalize(value).translate(_RU_TRANSLIT)
+
+
+def _strip_all_brackets(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"\([^)]*\)|\[[^]]*\]", " ", str(value or ""))).strip()
+
+
+def _phrase_in_text(phrase: str, haystack: str) -> bool:
+    if not phrase or len(phrase) < 4 or not haystack:
+        return False
+    return bool(re.search(r"(?:^|\s)" + re.escape(phrase) + r"(?:$|\s)", haystack))
+
+
+def find_present_library_copy(state: dict, meta: dict, *, exclude_track_id: str = "") -> tuple[str, dict] | None:
+    """Detect whether the user already has an available copy (manual UGC upload or catalog duplicate) in their library."""
+    from .matching import normalize, similarity
+    from .sources import artist_match_score, clean_title_core, ext_version_flags, numbers_in, split_artists_list
+
+    src_title = str(meta.get("title") or "")
+    src_ver = str(meta.get("version") or "")
+    src_album = str(meta.get("album") or "")
+    src_artists = split_artists_list(meta.get("artists") or meta.get("artist") or [])
+    src_dur = meta.get("duration_ms") or 0
+    src_isrc = normalize(meta.get("isrc") or "")
+    if not src_title or not src_artists:
+        return None
+
+    src_core = clean_title_core(src_title, src_ver, album=src_album)
+    src_base = normalize(_strip_all_brackets(src_title)) or src_core
+    src_base_tr = _translit_norm(_strip_all_brackets(src_title)) or _translit_norm(src_core)
+    src_nums = numbers_in(src_base)
+    src_flags = ext_version_flags(src_title, src_ver, album=src_album)
+    src_artists_norm = [normalize(a) for a in src_artists if normalize(a)]
+    src_artists_tr = [_translit_norm(a) for a in src_artists if _translit_norm(a)]
+    excl = base_id(exclude_track_id) if exclude_track_id else ""
+
+    for ptid, prec in (state.get("tracks") or {}).items():
+        if prec.get("status") != "present":
+            continue
+        if excl and base_id(ptid) == excl:
+            continue
+        pm = prec.get("metadata") or {}
+        p_is_upload = bool(pm.get("is_upload") or pm.get("filename"))
+        p_title = str(pm.get("title") or "")
+        p_ver = str(pm.get("version") or "")
+        p_fn = str(pm.get("filename") or "")
+        p_album = str(pm.get("album") or "")
+        p_artists = split_artists_list(pm.get("artists") or [])
+        p_dur = pm.get("duration_ms") or 0
+        p_isrc = normalize(pm.get("isrc") or "")
+
+        if p_is_upload:
+            # Manual user upload: allow transliterated filenames, truncated tags, or single co-artist credit.
+            p_blob_norm = normalize(" ".join([p_title, p_fn, *p_artists]))
+            p_blob_tr = _translit_norm(" ".join([p_title, p_fn, *p_artists]))
+            artist_ok = (
+                (bool(p_artists) and artist_match_score(src_artists, p_artists) >= 0.85)
+                or any(len(a) >= 3 and _phrase_in_text(a, p_blob_norm) for a in src_artists_norm)
+                or any(len(a) >= 3 and _phrase_in_text(a, p_blob_tr) for a in src_artists_tr)
+            )
+            if not artist_ok:
+                continue
+            p_base = normalize(_strip_all_brackets(p_title or p_fn))
+            p_base_tr = _translit_norm(_strip_all_brackets(p_title or p_fn))
+            p_fn_tr = _translit_norm(p_fn)
+            title_ok = (
+                (src_nums == numbers_in(p_base) and similarity(src_base, p_base) >= 0.85)
+                or (src_nums == numbers_in(p_base_tr) and similarity(src_base_tr, p_base_tr) >= 0.85)
+                or _phrase_in_text(src_base, p_blob_norm)
+                or _phrase_in_text(src_base_tr, p_fn_tr)
+            )
+            if not title_ok:
+                continue
+            # Reject if user's upload introduces an incompatible version (e.g. slowed/instrumental when source wasn't).
+            p_flags = ext_version_flags(p_title, p_ver, album=p_album)
+            extra_flags = p_flags - src_flags - {"mixed"}
+            if extra_flags:
+                continue
+            if src_dur and p_dur and abs(p_dur - src_dur) > max(15000, src_dur * 0.15):
+                continue
+            return str(ptid), prec
+        else:
+            # Official catalog track in user's library: require strict exact-version & primary-artist match.
+            if src_isrc and p_isrc:
+                if src_isrc == p_isrc and (not src_dur or not p_dur or abs(p_dur - src_dur) <= 5000):
+                    return str(ptid), prec
+                continue
+            p_core = clean_title_core(p_title, p_ver, album=p_album)
+            if not p_core or src_nums != numbers_in(p_core):
+                continue
+            if similarity(src_core, p_core) < 0.92:
+                continue
+            p_flags = ext_version_flags(p_title, p_ver, album=p_album)
+            if src_flags != p_flags:
+                continue
+            if not p_artists:
+                continue
+            primary_ok = similarity(src_artists[0], p_artists[0]) >= 0.85 or any(
+                similarity(src_artists[0], pa) >= 0.90 for pa in p_artists
+            )
+            if not primary_ok or artist_match_score(src_artists, p_artists) < 0.85:
+                continue
+            if src_dur and p_dur and abs(p_dur - src_dur) > 5000:
+                continue
+            return str(ptid), prec
+    return None
+
+
+def list_existing_unavailable(state: dict, *, ledger: dict | None = None, include_duplicates: bool = False) -> list[dict]:
+    """Return currently unavailable tracks from before monitoring started, excluding already-present manual copies."""
     tracked_losses = {
         str(ev.get("track_id"))
         for ev in (state.get("events") or [])
         if ev.get("kind") == "platform_unavailable"
     }
+    ledger_tracks = (ledger or {}).get("tracks") or {}
     items = []
     for tid, track in (state.get("tracks") or {}).items():
-        if str(tid) in tracked_losses:
+        tid_s = str(tid)
+        if tid_s in tracked_losses:
             continue
         if track.get("status") != "unavailable":
             continue
+        led_item = ledger_tracks.get(tid_s) or {}
+        if led_item.get("status") in ("restored", "ignored"):
+            continue
         meta = track.get("metadata") or {}
+        if not include_duplicates and find_present_library_copy(state, meta, exclude_track_id=tid_s):
+            continue
         memberships = track.get("memberships") or track.get("historical_memberships") or {}
         items.append({
-            "track_id": str(tid),
-            "title": meta.get("title") or meta.get("filename") or str(tid),
+            "track_id": tid_s,
+            "title": meta.get("title") or meta.get("filename") or tid_s,
             "version": meta.get("version") or "",
             "artists": list(meta.get("artists") or []),
             "artist": ", ".join(meta.get("artists") or []),
@@ -1288,6 +1413,33 @@ def run_restore_pipeline(
             # Skip tracks explicitly ignored by the user unless they manually targeted this track_id.
             if entry.get("status") == "ignored" and not only_track_id:
                 continue
+
+            # If the user already restored this track manually in their library (available copy exists),
+            # avoid creating a duplicate copy!
+            if not only_track_id and not entry.get("copy_track_id"):
+                existing_copy = find_present_library_copy(state, track.get("metadata") or {}, exclude_track_id=track_id)
+                if existing_copy is not None:
+                    present_id, present_rec = existing_copy
+                    present_members = set((present_rec.get("memberships") or {}).keys())
+                    needed_members = {
+                        cid for cid, d in (entry.get("destinations") or {}).items()
+                        if d.get("kind") in ("likes", "owned_playlist")
+                    }
+                    if not needed_members or needed_members.issubset(present_members):
+                        entry.update(
+                            status="restored",
+                            strategy="manual_existing",
+                            source_origin="local_library",
+                            copy_track_id=present_id,
+                            playback_verified=True,
+                            restored_at=entry.get("restored_at") or now(),
+                            last_error="",
+                        )
+                        for cid, d in (entry.get("destinations") or {}).items():
+                            if cid in present_members:
+                                d["status"] = "done"
+                        save_ledger(output_dir, ledger)
+                        continue
 
             # If already completely restored and verified, ensure temporary files are cleaned and check official upgrade.
             if entry.get("status") == "restored" and entry.get("playback_verified"):
