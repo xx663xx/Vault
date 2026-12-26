@@ -377,6 +377,8 @@ class TelegramBotController:
         self.login_poller = login_poller or (lambda code: poll_device_login(Http(), code, max_wait=300.0))
         self._login_lock = threading.Lock()
         self._login_active = False
+        self._bulk_lock = threading.Lock()
+        self._bulk_active = False
 
     def _cfg(self) -> dict:
         from .pipeline import load_restore_config
@@ -425,9 +427,11 @@ class TelegramBotController:
             return False, "Нужно заново войти в Яндекс Музыку. Нажми «Войти в Яндекс» в главном меню."
         return False, f"Проверка завершилась с кодом {rc}. Подробности в data/monitoring/scheduled-run.log."
 
-    def _default_restore_runner(self, track_id: str | None = None) -> tuple[bool, str]:
+    def _default_restore_runner(self, track_id: str | None = None, *, include_existing: bool = False) -> tuple[bool, str]:
         from .restore import main as restore_main
         argv = ["--apply", "--force-retry"]
+        if include_existing:
+            argv.append("--include-existing-unavailable")
         if track_id:
             argv += ["--track-id", str(track_id)]
         try:
@@ -440,6 +444,11 @@ class TelegramBotController:
                         return True, f"✅ Трек {item.get('artist', '')} – {item.get('title', track_id)} восстановлен."
                     err = item.get("last_error") or _short_problem_tag(item)
                     return False, f"Трек {track_id}: {err}"
+                if include_existing:
+                    stuck = len(self._stuck_tracks())
+                    if stuck:
+                        return True, f"Массовое восстановление завершено. Требуют внимания: {stuck}."
+                    return True, "✅ Массовое восстановление завершено. Все найденные треки добавлены в плейлисты."
                 return True, "Восстановление завершено."
             return False, f"Восстановление завершилось с кодом {rc}."
         except SystemExit as exc:
@@ -687,6 +696,7 @@ class TelegramBotController:
             nav.append(("Вперед ➡️", f"gray:{page + 1}"))
         if nav:
             rows.append(nav)
+        rows.append([(f"▶️ Восстановить все ({len(items)})", "gray_all_confirm")])
         rows.append([("◀️ Главное меню", "menu:home")])
         text = (
             f"<b>📂 Ранее пропавшие треки ({len(items)})</b> · стр. {page + 1}/{total_pages}\n"
@@ -821,6 +831,61 @@ class TelegramBotController:
         elif data.startswith("track:"):
             tid = base_id(data.split(":", 1)[1])
             show(*self.render_track_card(tid))
+        elif data == "gray_all_confirm":
+            from .pipeline import list_existing_unavailable
+            items = list_existing_unavailable(self._catalog_state(), ledger=self._ledger())
+            if not items:
+                show("Ранее пропавших треков для восстановления не осталось.", _kb([[("◀️ Главное меню", "menu:home")]]))
+            else:
+                text = (
+                    f"<b>Восстановить все ранее пропавшие треки ({len(items)})?</b>\n\n"
+                    "Программа проверит каждый трек, найдет лучший вариант, соберет теги с обложкой и добавит в плейлисты. "
+                    "Это займет пару минут, итог пришлю отдельным сообщением."
+                )
+                show(text, _kb([
+                    [("✅ Да, запустить", "act:restore_gray_all")],
+                    [("◀️ Отмена", "gray:0")],
+                ]))
+        elif data == "act:restore_gray_all":
+            with self._bulk_lock:
+                if self._bulk_active:
+                    if cb_id:
+                        self.api.answer_callback(cb_id, "Восстановление уже идет")
+                    return
+                self._bulk_active = True
+            from .pipeline import list_existing_unavailable
+            count = len(list_existing_unavailable(self._catalog_state(), ledger=self._ledger()))
+            if cb_id:
+                self.api.answer_callback(cb_id, "Запускаю массовое восстановление...")
+            show(
+                f"▶️ Запустил восстановление всех ранее пропавших треков ({count}).\n"
+                "Можешь закрыть чат, итог пришлю по завершении.",
+                _kb([[("◀️ Главное меню", "menu:home")]]),
+            )
+
+            def _bulk_worker():
+                try:
+                    try:
+                        _, summary = self.restore_runner(None, include_existing=True)
+                    except TypeError:
+                        _, summary = self.restore_runner(None)
+                    stuck = self._stuck_tracks()
+                    kb_rows: list[list[tuple[str, str]]] = []
+                    if stuck:
+                        kb_rows.append([(f"📋 Требуют внимания ({len(stuck)})", "menu:queue")])
+                    kb_rows.append([("📜 История", "menu:history"), ("◀️ Главное меню", "menu:home")])
+                    self.api.send_message(self.chat_id, html.escape(summary), _kb(kb_rows))
+                except Exception as exc:
+                    self.api.send_message(
+                        self.chat_id,
+                        f"Ошибка массового восстановления: {html.escape(str(exc))}",
+                        _kb([[("◀️ Главное меню", "menu:home")]]),
+                    )
+                finally:
+                    with self._bulk_lock:
+                        self._bulk_active = False
+
+            threading.Thread(target=_bulk_worker, daemon=True, name="tg-restore-all-gray").start()
         elif data.startswith("gray:"):
             page = int(data.split(":", 1)[1]) if data.split(":", 1)[1].isdigit() else 0
             show(*self.render_gray_list(page))

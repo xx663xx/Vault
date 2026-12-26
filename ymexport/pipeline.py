@@ -1153,8 +1153,10 @@ def _latest_loss_events(
             losses[tid] = {**event, "previous_memberships": merged_members}
 
     if include_existing_unavailable:
-        for tid in (state.get("tracks") or {}):
+        for tid, track in (state.get("tracks") or {}).items():
             if tid not in losses:
+                if find_present_library_copy(state, track.get("metadata") or {}, exclude_track_id=str(tid)):
+                    continue
                 synth = _synthetic_loss_event(state, tid)
                 if synth is not None:
                     losses[tid] = synth

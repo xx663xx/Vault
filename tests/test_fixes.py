@@ -417,7 +417,7 @@ class InteractiveFeaturesTests(unittest.TestCase):
             ctrl.process_updates([{"update_id": 11, "message": {"chat": {"id": 555}, "text": "/start"}}])
             self.assertEqual(len(api.sent), before_sent)
 
-            # 5. Previously unavailable tracks screen renders track 777 as inline button.
+            # 5. Previously unavailable tracks screen renders track 777 and restore-all button.
             ctrl.process_updates([
                 {"update_id": 12, "callback_query": {"id": "c6", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray:0"}},
             ])
@@ -425,6 +425,23 @@ class InteractiveFeaturesTests(unittest.TestCase):
             self.assertIn("Ранее пропавшие треки", last_text)
             callbacks = [btn["callback_data"] for row in last_kb["inline_keyboard"] for btn in row]
             self.assertIn("graypick:777", callbacks)
+            self.assertIn("gray_all_confirm", callbacks)
+
+            # Confirm and trigger restore-all in background.
+            bulk_done = __import__("threading").Event()
+            bulk_called = []
+
+            def fake_restore(tid=None, *, include_existing=False):
+                bulk_called.append((tid, include_existing))
+                bulk_done.set()
+                return True, "BULK-OK"
+
+            ctrl.restore_runner = fake_restore
+            ctrl.handle_callback({"id": "c6b", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "gray_all_confirm"})
+            self.assertIn("Восстановить все ранее пропавшие треки", api.edited[-1][2])
+            ctrl.handle_callback({"id": "c6c", "message": {"chat": {"id": 555}, "message_id": 10}, "data": "act:restore_gray_all"})
+            self.assertTrue(bulk_done.wait(timeout=3.0))
+            self.assertEqual(bulk_called, [(None, True)])
 
             # 6. Redesigned home screen is concise (no track count clutter, shows human status & next time).
             (root / "last-run.json").write_text(json.dumps({
