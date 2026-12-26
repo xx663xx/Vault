@@ -54,6 +54,42 @@ class Snapshot:
     def save(self, name, value):
         dump_json(self.path / name, scrub(value, self.token))
 
+    def load(self, name):
+        target = self.path / name
+        if target.exists():
+            return json.loads(target.read_text(encoding="utf-8"))
+        return None
+
+
+class MemorySnapshot:
+    """In-memory Snapshot variant for monitoring scans: avoids disk thrashing, hashing, and redaction I/O."""
+
+    def __init__(self, token=""):
+        self.path = None
+        self.token = token
+        self._responses: dict[str, dict] = {}
+        self._saved: dict[str, object] = {}
+        self._lock = Lock()
+
+    def request(self, api, key, path, data=None, fresh=False):
+        if not fresh:
+            with self._lock:
+                cached = self._responses.get(key)
+            if cached is not None:
+                return cached
+        response = api.request(path, data)
+        with self._lock:
+            self._responses[key] = response
+        return response
+
+    def save(self, name, value):
+        with self._lock:
+            self._saved[name] = value
+
+    def load(self, name):
+        with self._lock:
+            return self._saved.get(name)
+
 
 COLUMNS = ["collection_id", "collection_title", "source_position", "track_id", "album_id", "filename", "transfer_method", "search_query",
            "timestamp_raw", "title", "artists", "album", "year", "duration_ms", "version", "isrc",

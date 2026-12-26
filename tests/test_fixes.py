@@ -348,7 +348,10 @@ class InteractiveFeaturesTests(unittest.TestCase):
                         "status": "unavailable",
                         "memberships": {"likes": {"title": "Мне нравится", "positions": [1]}},
                         "metadata": {"title": "Old Song", "artists": ["Singer"]},
-                    }
+                    },
+                    "12345": {"status": "unavailable", "metadata": {"title": "Track A", "artists": ["A"]}},
+                    "67890": {"status": "unavailable", "metadata": {"title": "Track B", "artists": ["B"]}},
+                    "24680": {"status": "unavailable", "metadata": {"title": "Track C", "artists": ["C"]}},
                 },
                 "events": [],
             }), encoding="utf-8")
@@ -449,11 +452,17 @@ class InteractiveFeaturesTests(unittest.TestCase):
                 "counts": {"present": 2917, "unavailable": 30},
                 "new_events": 1,
             }), encoding="utf-8")
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            ctrl.clock = lambda: datetime(2026, 12, 26, 15, 0, tzinfo=ZoneInfo("Europe/Moscow"))
             home_text, _ = ctrl.render_home()
             self.assertIn("Все треки на месте", home_text)
-            self.assertIn("следующая в <b>20:00</b>", home_text)
+            self.assertIn("следующая сегодня в <b>20:00</b>", home_text)
             self.assertNotIn("2 917", home_text)
             self.assertNotIn("Новых изменений", home_text)
+            ctrl.clock = lambda: datetime(2026, 12, 26, 21, 0, tzinfo=ZoneInfo("Europe/Moscow"))
+            home_after, _ = ctrl.render_home()
+            self.assertIn("следующая завтра в <b>20:00</b>", home_after)
 
             # 7. Preview audition, approval, ignore/unignore, and history screen.
             preview_mp3 = queue_dir / "previews" / "333.mp3"

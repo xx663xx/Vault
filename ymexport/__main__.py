@@ -12,8 +12,10 @@ from pathlib import Path
 
 from .archive import Snapshot, validate_snapshot
 from .exporter import Exporter
+from .logging_utils import configure_logging
 from .paths import PROJECT_ROOT, TOKEN_FILE
 from .platform_utils import file_lock, safe_umask
+from .storage import LockBusyError, read_yandex_token
 from .transport import ApiError, Http, Yandex, device_login, dump_json
 
 PROJECT = PROJECT_ROOT
@@ -25,7 +27,7 @@ def locked(path):
         with file_lock(Path(path) / ".lock"):
             yield
     except BlockingIOError:
-        raise ApiError("Этот снимок уже обрабатывается другим процессом.") from None
+        raise LockBusyError("Этот снимок уже обрабатывается другим процессом.") from None
 
 
 def token_for(args):
@@ -38,7 +40,7 @@ def token_for(args):
         dump_json(TOKEN_FILE, {"access_token": token})
         print("Вход подтвержден. Токен сохранен только в локальном файле с правами 600.")
     else:
-        token = json.loads(TOKEN_FILE.read_text(encoding="utf-8")).get("access_token", "")
+        return read_yandex_token(TOKEN_FILE)
     if not isinstance(token, str) or not token or any(c.isspace() for c in token):
         raise ApiError("Токен пуст или имеет неверный формат.")
     return token
@@ -66,6 +68,7 @@ def run_login(args) -> int:
 
 def main(argv=None):
     safe_umask(0o077)
+    configure_logging()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv:
         from .cli_menu import run_interactive_menu

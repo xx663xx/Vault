@@ -18,17 +18,17 @@ from .paths import (
     TOKEN_FILE,
     configured_timezone,
 )
-from .pipeline import list_existing_unavailable, load_restore_config, save_restore_config
+from .pipeline import (
+    build_dry_run_summary,
+    list_deleted_playlists,
+    list_existing_unavailable,
+    load_restore_config,
+    save_restore_config,
+)
 from .platform_utils import IS_WINDOWS
+from .storage import read_json
 from .telegram_bot import COOKIES_CYCLE, RETRY_CYCLE, TIMEZONE_CHOICES, save_manual_source
-
-
-def _read_json(path: Path) -> dict:
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError, OSError):
-        return {}
+from .telegram_notify import NOTIFY_LEVEL_LABELS, NOTIFY_LEVELS, effective_notify_level
 
 
 def _on_off(flag: bool) -> str:
@@ -63,13 +63,23 @@ def _settings_menu() -> None:
         print(f"6. Cookies YouTube из браузера: {cookies}")
         print(f"7. Автоудаление временных MP3: {_on_off(bool(cfg.get('cleanup_after_restore', True)))}")
         print(f"8. Автообновление yt-dlp: {_on_off(bool(cfg.get('auto_update_ytdlp', True)))}")
-        print(f"9. Уведомления Telegram: {_on_off(bool(cfg.get('telegram_enabled', False)))}")
+        level = effective_notify_level(cfg)
+        print(f"9. Уведомления Telegram: {NOTIFY_LEVEL_LABELS.get(level, level)}")
         print("0. Назад")
         choice = input("Выбери пункт: ").strip()
         if choice == "0" or not choice:
             return
         if choice == "1":
-            save_restore_config({**cfg, "auto_restore_real_playlists": not bool(cfg.get("auto_restore_real_playlists"))})
+            cur_auto = bool(cfg.get("auto_restore_real_playlists"))
+            if not cur_auto and STATE_FILE.is_file():
+                state = read_json(STATE_FILE)
+                ledger = read_json(RESTORE_QUEUE_DIR / "restore-state.json")
+                plan = build_dry_run_summary(state, MANUAL_FILES_DIR, RESTORE_QUEUE_DIR, ledger=ledger)
+                print("\n" + plan["text"] + "\n")
+                confirm = input("Включить автовосстановление в реальные плейлисты? [д/Н]: ").strip().lower()
+                if confirm not in ("д", "да", "y", "yes"):
+                    continue
+            save_restore_config({**cfg, "auto_restore_real_playlists": not cur_auto})
         elif choice == "2":
             raw = input("Введи время в формате ЧЧ:ММ (например 18:00): ").strip()
             parts = raw.split(":")
@@ -111,7 +121,13 @@ def _settings_menu() -> None:
         elif choice == "8":
             save_restore_config({**cfg, "auto_update_ytdlp": not bool(cfg.get("auto_update_ytdlp", True))})
         elif choice == "9":
-            save_restore_config({**cfg, "telegram_enabled": not bool(cfg.get("telegram_enabled", False))})
+            cur_lvl = effective_notify_level(cfg)
+            nxt_lvl = NOTIFY_LEVELS[(NOTIFY_LEVELS.index(cur_lvl) + 1) % len(NOTIFY_LEVELS)] if cur_lvl in NOTIFY_LEVELS else "all"
+            save_restore_config({
+                **cfg,
+                "telegram_notify_level": nxt_lvl,
+                "telegram_enabled": nxt_lvl != "off",
+            })
 
 
 def _telegram_menu() -> None:
@@ -152,8 +168,8 @@ def _gray_tracks_menu() -> None:
     if not STATE_FILE.is_file():
         print("Каталог еще не собран. Сначала выполни пункт 1 (Обновить каталог).")
         return
-    state = _read_json(STATE_FILE)
-    items = list_existing_unavailable(state, ledger=_read_json(RESTORE_QUEUE_DIR / "restore-state.json"))
+    state = read_json(STATE_FILE)
+    items = list_existing_unavailable(state, ledger=read_json(RESTORE_QUEUE_DIR / "restore-state.json"))
     if not items:
         print("Ранее пропавших треков в каталоге не найдено.")
         return
@@ -198,6 +214,32 @@ def _scheduler_menu() -> None:
         print(msg)
 
 
+def _deleted_playlists_menu() -> None:
+    from .restore import main as restore_main
+
+    if not STATE_FILE.is_file():
+        print("Каталог еще не собран.")
+        return
+    state = read_json(STATE_FILE)
+    ledger = read_json(RESTORE_QUEUE_DIR / "restore-state.json")
+    deleted = list_deleted_playlists(state, ledger)
+    if not deleted:
+        print("Удаленных личных плейлистов не обнаружено.")
+        return
+    print("\n--- Удаленные плейлисты (можно пересоздать из снимка) ---")
+    for idx, pl in enumerate(deleted, 1):
+        print(f"  {idx}. {pl['title']} ({pl['playlist_id']}) – треков в снимке: {pl['track_count']}")
+    choice = input("Введи номер для пересоздания (Enter – назад): ").strip()
+    if choice.isdigit() and 1 <= int(choice) <= len(deleted):
+        chosen = deleted[int(choice) - 1]
+        confirm = input(f"Пересоздать плейлист «{chosen['title']}» в аккаунте? [д/Н]: ").strip().lower()
+        if confirm in ("д", "да", "y", "yes"):
+            try:
+                restore_main(["--restore-playlist", chosen["playlist_id"]])
+            except SystemExit:
+                pass
+
+
 def run_interactive_menu() -> int:
     from .doctor import main as doctor_main
     from .monitor import main as monitor_main
@@ -205,14 +247,15 @@ def run_interactive_menu() -> int:
 
     while True:
         cfg = load_restore_config(CONFIG_FILE)
-        token_ok = TOKEN_FILE.is_file() and bool(_read_json(TOKEN_FILE).get("access_token"))
+        token_ok = TOKEN_FILE.is_file() and bool(read_json(TOKEN_FILE).get("access_token"))
         tg_ok = TELEGRAM_CREDS_FILE.is_file()
         sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
-        ledger = _read_json(RESTORE_QUEUE_DIR / "restore-state.json")
+        ledger = read_json(RESTORE_QUEUE_DIR / "restore-state.json")
         tracks = (ledger.get("tracks") or {}).values()
-        queued = sum(1 for t in tracks if t.get("status") not in ("restored", "available_again"))
-        last_run = _read_json(STATE_FILE.parent / "last-run.json")
+        queued = sum(1 for t in tracks if t.get("status") not in ("restored", "available_again", "ignored"))
+        last_run = read_json(STATE_FILE.parent / "last-run.json")
         present = (last_run.get("counts") or {}).get("present")
+        deleted_pls = list_deleted_playlists(read_json(STATE_FILE), ledger) if STATE_FILE.is_file() else []
 
         print("\n========================================")
         print("  Vault (Яндекс Музыка)")
@@ -231,6 +274,8 @@ def run_interactive_menu() -> int:
         print("  7. Повторить восстановление очереди сейчас")
         print("  8. Проверить систему (doctor)")
         print("  9. Открыть HTML-отчеты в браузере")
+        if deleted_pls:
+            print(f" 10. Пересоздать удаленный плейлист из снимка ({len(deleted_pls)})")
         print("  0. Выход")
         try:
             choice = input("\nВыбери действие: ").strip()
@@ -255,7 +300,8 @@ def run_interactive_menu() -> int:
             _scheduler_menu()
         elif choice == "7":
             try:
-                restore_main(["--apply", "--force-retry"])
+                argv = ["--auto"]
+                restore_main(argv)
             except SystemExit:
                 pass
         elif choice == "8":
@@ -263,5 +309,7 @@ def run_interactive_menu() -> int:
         elif choice == "9":
             _open_file(CATALOG_REPORT)
             _open_file(MISSING_REPORT)
+        elif choice == "10" and deleted_pls:
+            _deleted_playlists_menu()
         else:
-            print("Неизвестный пункт. Введи цифру от 0 до 9.")
+            print("Неизвестный пункт. Введи цифру из меню.")

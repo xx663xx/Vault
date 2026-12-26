@@ -4,12 +4,12 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
-import tempfile
+import logging
 from pathlib import Path
 
-from .archive import Snapshot, now
+from .archive import MemorySnapshot, now
 from .exporter import Exporter, base_id, identify_metadata
+from .logging_utils import configure_logging
 from .paths import (
     CATALOG_REPORT_NAME,
     MISSING_REPORT,
@@ -21,8 +21,10 @@ from .paths import (
     SCHEDULER_STATUS_FILE,
     TOKEN_FILE,
 )
+from .storage import LockBusyError, invalidate_json_cache, read_json, read_yandex_token
 from .transport import ApiError, Yandex, dump_json, private_write, segment
 
+logger = logging.getLogger("ymexport.monitor")
 PROJECT = PROJECT_ROOT
 FIELDS = ('title', 'artists', 'album', 'version', 'filename', 'duration_ms', 'isrc',
           'album_cover_uri', 'is_upload', 'upload_owner_uids', 'metadata_status')
@@ -194,43 +196,38 @@ def run(api, output, notify=print, reports=None):
     report_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     with locked(output):
         state_path = output / 'state.json'
-        state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else None
-        with tempfile.TemporaryDirectory(prefix='.scan-', dir=output) as folder:
-            library = Exporter(
-                api,
-                Snapshot(folder, api.token),
-                notify=notify,
-                fast_monitor=True,
-                known_tracks=(state or {}).get('tracks'),
-                read_workers=4,
-            ).run()
-            try:
-                next_state = merge_library(state, library, api)
-            except ApiError:
-                dump_json(output / 'last-failed-scan.json', {'at': now(),
-                          'issues': library['issues'], 'summary': library['summary']})
-                raise
+        state = read_json(state_path) if state_path.exists() else None
+        library = Exporter(
+            api,
+            MemorySnapshot(api.token),
+            notify=notify,
+            fast_monitor=True,
+            known_tracks=(state or {}).get('tracks'),
+            known_collections=(state or {}).get('collections'),
+            read_workers=4,
+        ).run()
+        try:
+            next_state = merge_library(state, library, api)
+        except ApiError:
+            dump_json(output / 'last-failed-scan.json', {'at': now(),
+                      'issues': library['issues'], 'summary': library['summary']})
+            raise
         # Render before committing; state is authoritative and reports can be regenerated.
         existing_ledger = None
         existing_sched = None
         if is_default_output:
             ledger_file = RESTORE_QUEUE_DIR / 'restore-state.json'
             if ledger_file.is_file():
-                try:
-                    existing_ledger = json.loads(ledger_file.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    existing_ledger = None
+                existing_ledger = read_json(ledger_file) or None
             if SCHEDULER_STATUS_FILE.is_file():
-                try:
-                    existing_sched = json.loads(SCHEDULER_STATUS_FILE.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    existing_sched = None
+                existing_sched = read_json(SCHEDULER_STATUS_FILE) or None
         pages = [
             (name, render(next_state, problems, restore_ledger=existing_ledger if problems else None,
                           scheduler_status=existing_sched if problems else None))
             for name, problems in [(CATALOG_REPORT_NAME, False), (MISSING_REPORT_NAME, True)]
         ]
-        dump_json(state_path, next_state)
+        dump_json(state_path, next_state, compact=True)
+        invalidate_json_cache(state_path)
         for name, page in pages:
             private_write(report_dir / name, page.encode('utf-8'))
         counts = {status: sum(r['status'] == status for r in next_state['tracks'].values())
@@ -249,18 +246,18 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, default=MONITORING_DIR)
     args = parser.parse_args(argv)
     safe_umask(0o077)
+    configure_logging()
     try:
-        if not TOKEN_FILE.exists():
-            raise ApiError(
-                'Сначала выполни вход в Яндекс Музыку: python3 -m ymexport login '
-                '(или открой Vault.command / Vault.cmd).'
-            )
-        token = json.loads(TOKEN_FILE.read_text(encoding='utf-8')).get('access_token')
-        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
-            raise ApiError('Локальный токен отсутствует или поврежден.')
+        token = read_yandex_token(TOKEN_FILE)
         api = Yandex(token)
-        print(json.dumps(run(api, args.output), ensure_ascii=False, indent=2))
+        scan_summary = run(api, args.output)
+        print(json.dumps(scan_summary, ensure_ascii=False, indent=2))
+    except LockBusyError as exc:
+        logger.info('Мониторинг пропущен: %s', exc)
+        print('Мониторинг уже выполняется в другом процессе.')
+        return 42
     except ApiError as exc:
+        logger.error('Мониторинг не завершен: %s', exc)
         print('Мониторинг не завершен: ' + str(exc))
         if exc.status == 401:
             try:
@@ -271,26 +268,27 @@ def main(argv=None):
                     'Открой Vault.command / Vault.cmd (пункт «Войти в Яндекс Музыку») '
                     'или выполни в терминале: python3 -m ymexport login',
                 )
-            except Exception:
-                pass
+            except Exception as notify_exc:
+                logger.warning('Не удалось отправить уведомление об истекшем токене: %s', notify_exc)
         return 41 if exc.status == 401 else 1
     except (OSError, ValueError) as exc:
+        logger.error('Мониторинг не завершен (IO/Value): %s', exc)
         print('Мониторинг не завершен: ' + str(exc))
         return 1
     if args.output.resolve() == MONITORING_DIR.resolve():
-        from .pipeline import load_ledger, load_restore_config, run_restore_pipeline
+        from .pipeline import cleanup_orphaned_artifacts, load_ledger, load_restore_config, run_restore_pipeline
         from .restore import LIBRARY, OUTPUT, STATE, format_restore_summary
         from .self_update import maybe_update_ytdlp
         from .telegram_notify import notify_restore_changes
         from .yandex_write import YandexWriteClient
         try:
             config = load_restore_config()
-            if config.get('telegram_enabled'):
+            if config.get('telegram_enabled') or config.get('telegram_notify_level', 'all') != 'off':
                 try:
                     from .telegram_bot import poll_once
-                    poll_once(config=config)
-                except Exception:
-                    pass
+                    poll_once(config=config, inside_monitor=True)
+                except Exception as poll_exc:
+                    logger.warning('Ошибка poll_once перед конвейером: %s', poll_exc)
                 # Re-read config in case user toggled settings via Telegram buttons!
                 config = load_restore_config()
             if config.get('auto_update_ytdlp', True):
@@ -299,9 +297,9 @@ def main(argv=None):
                         reason='scheduled',
                         interval_days=int(config.get('ytdlp_auto_update_days', 30)),
                     )
-                except Exception:
-                    pass
-            state_data = json.loads(STATE.read_text(encoding='utf-8'))
+                except Exception as upd_exc:
+                    logger.warning('Ошибка автообновления yt-dlp: %s', upd_exc)
+            state_data = read_json(STATE)
             writer = YandexWriteClient(token)
             queue = run_restore_pipeline(
                 state_data,
@@ -315,25 +313,36 @@ def main(argv=None):
                 upgrade_ugc_to_yandex_catalog=bool(config.get('upgrade_ugc_to_yandex_catalog', True)),
             )
             ledger = load_ledger(OUTPUT, state_data['account_uid'])
-            sched_status = None
-            if SCHEDULER_STATUS_FILE.is_file():
-                try:
-                    sched_status = json.loads(SCHEDULER_STATUS_FILE.read_text(encoding='utf-8'))
-                except (OSError, ValueError):
-                    sched_status = None
+            try:
+                cleanup_orphaned_artifacts(OUTPUT, LIBRARY, ledger)
+            except Exception as clean_exc:
+                logger.debug('Ошибка фоновой очистки артефактов: %s', clean_exc)
+            sched_status = read_json(SCHEDULER_STATUS_FILE) or None if SCHEDULER_STATUS_FILE.is_file() else None
             private_write(MISSING_REPORT,
                           render(state_data, True, restore_ledger=ledger, scheduler_status=sched_status).encode('utf-8'))
             try:
                 notify_restore_changes(ledger, config=config)
-            except Exception:
-                pass
+            except Exception as notify_exc:
+                logger.warning('Ошибка отправки уведомлений об изменениях: %s', notify_exc)
             summary = format_restore_summary(ledger)
             print('Очередь восстановления', json.dumps(queue['counts'], ensure_ascii=False))
             upgraded_note = f", заменено на оригинал Яндекса: {len(queue.get('upgraded') or [])}" if queue.get('upgraded') else ""
             print(f"Восстановлено: {len(summary['restored'])}, в очереди: {len(summary['queued'])}{upgraded_note}, "
                   f"автозапись в реальные плейлисты: {'вкл' if config.get('auto_restore_real_playlists') else 'выкл'}.")
+        except LockBusyError as exc:
+            logger.info('Конвейер восстановления уже запущен в другом процессе: %s', exc)
+            print('Каталог обновлен, но конвейер восстановления уже выполняется в другом процессе.')
+            return 42
         except (ApiError, OSError, ValueError) as exc:
+            logger.error('Ошибка конвейера восстановления: %s', exc)
             print('Каталог обновлен. Ошибка конвейера восстановления. ' + str(exc))
+            last_run_path = args.output / 'last-run.json'
+            lr = read_json(last_run_path)
+            if lr:
+                lr['pipeline_ok'] = False
+                lr['pipeline_error'] = str(exc)[:300]
+                dump_json(last_run_path, lr)
+            return 2
     return 0
 
 

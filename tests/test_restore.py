@@ -4,7 +4,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
-from ymexport.restore import catalog_cover_uri, cover_index, matches_isrc, media_tool, prepare, probe, save_catalog_cover
+from ymexport.pipeline import run_restore_pipeline
+from ymexport.restore import catalog_cover_uri, cover_index, matches_isrc, media_tool, probe, save_catalog_cover
+
+from tests.test_pipeline import FakeYandexWriteClient
 
 
 class RestoreTests(unittest.TestCase):
@@ -62,21 +65,39 @@ class RestoreTests(unittest.TestCase):
                                                      '42:1': {'title': 'хаус', 'positions': [2]}}}],
             }
             output = root / 'queue'
-            report = prepare(state, library, output)
+            client = FakeYandexWriteClient()
+            client.probe_responses['123'] = [{'id': '123', 'available': False, 'error': 'no-rights'}]
+            report = run_restore_pipeline(
+                state, library, output, client,
+                apply_writes=False, allow_external=False, notify=lambda *_: None,
+            )
             item = report['items'][0]
             self.assertEqual(item['status'], 'ready', item)
-            self.assertEqual([d['positions'] for d in item['destinations']], [[3], [2]])
-            self.assertEqual([d['kind'] for d in item['destinations']], ['likes', 'owned_playlist'])
-            prepared = probe(Path(item['file']))
+            dests = item['destinations']
+            self.assertEqual(dests['likes']['target_positions'], [3])
+            self.assertEqual(dests['42:1']['target_positions'], [2])
+            self.assertEqual([dests['likes']['kind'], dests['42:1']['kind']], ['likes', 'owned_playlist'])
+            prepared = probe(Path(item['prepared_file']))
             self.assertIsNotNone(cover_index(prepared))
             self.assertAlmostEqual(float(prepared['format']['duration']), 3, delta=0.1)
 
-            self.assertEqual(prepare(state, library, output)['counts'], {'ready': 1})
+            self.assertEqual(
+                run_restore_pipeline(state, library, output, client, apply_writes=False, allow_external=False, notify=lambda *_: None)['counts'],
+                {'ready': 1},
+            )
             self.assertEqual(len(list(output.glob('*.mp3'))), 1)
-            api = Mock()
-            api.result.side_effect = [{'account': {'uid': 42}}, [{'id': '123', 'available': True}]]
-            verified = prepare(state, library, output, api=api)
+            client.probe_responses['123'] = [{'id': '123', 'available': True}]
+            verified = run_restore_pipeline(
+                state, library, output, client,
+                apply_writes=False, allow_external=False, notify=lambda *_: None,
+            )
             self.assertEqual(verified['counts'], {'available_again': 1})
-            self.assertNotIn('file', verified['items'][0])
+
+            # Different mix must not match the existing local file.
+            client.probe_responses['123'] = [{'id': '123', 'available': False, 'error': 'no-rights'}]
             metadata['version'] = 'Different Mix'
-            self.assertEqual(prepare(state, library, output)['counts'], {'missing_file': 1})
+            output2 = root / 'queue2'
+            self.assertEqual(
+                run_restore_pipeline(state, library, output2, client, apply_writes=False, allow_external=False, notify=lambda *_: None)['counts'],
+                {'missing_file': 1},
+            )

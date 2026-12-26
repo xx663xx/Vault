@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import html
+import inspect
 import json
+import logging
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,11 +13,37 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .archive import now
-from .paths import MISSING_REPORT_NAME, RESTORE_QUEUE_DIR, TELEGRAM_CREDS_FILE, TELEGRAM_STATE_FILE
+from .logging_utils import configure_logging
+from .paths import (
+    MISSING_REPORT_NAME,
+    MONITORING_DIR,
+    RESTORE_QUEUE_DIR,
+    TELEGRAM_CREDS_FILE,
+    TELEGRAM_STATE_FILE,
+)
+from .storage import read_json, update_json_locked
 from .transport import dump_json, private_write
 
+logger = logging.getLogger("ymexport.telegram_notify")
 CREDS_FILE = TELEGRAM_CREDS_FILE
 STATE_FILE = TELEGRAM_STATE_FILE
+NOTIFY_LEVELS = ("all", "important", "off")
+NOTIFY_LEVEL_LABELS = {
+    "all": "Всё",
+    "important": "Только важное",
+    "off": "Выкл",
+}
+
+
+def effective_notify_level(config: dict | None) -> str:
+    """Resolve effective notification level: 'all', 'important', or 'off' (back-compat with telegram_enabled)."""
+    cfg = config or {}
+    raw = str(cfg.get("telegram_notify_level") or "").strip().lower()
+    if raw in ("important", "off"):
+        return raw
+    if not cfg.get("telegram_enabled", False):
+        return "off"
+    return "all"
 
 QUEUE_ALERT_STATUSES = {
     "source_not_found",
@@ -39,11 +67,8 @@ SHORT_REASONS = {
 
 
 def load_credentials(creds_path: Path = CREDS_FILE, config: dict | None = None) -> tuple[str, str] | None:
-    try:
-        data = json.loads(Path(creds_path).read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError, OSError):
-        return None
-    if not isinstance(data, dict):
+    data = read_json(creds_path)
+    if not data:
         return None
     token = str(data.get("bot_token") or "").strip()
     chat_id = str(data.get("chat_id") or (config or {}).get("telegram_chat_id") or "").strip()
@@ -59,13 +84,10 @@ def save_credentials(bot_token: str, chat_id: str, creds_path: Path = CREDS_FILE
 
 
 def _read_state(path: Path) -> dict:
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            data.setdefault("tracks", {})
-            return data
-    except (FileNotFoundError, ValueError, OSError):
-        pass
+    data = read_json(path)
+    if data:
+        data.setdefault("tracks", {})
+        return data
     return {"schema": 1, "tracks": {}}
 
 
@@ -160,32 +182,24 @@ def build_delta_message(ledger: dict, prev_state: dict) -> tuple[str | None, dic
 
 
 def send_telegram_message(bot_token: str, chat_id: str, html_text: str, reply_markup: dict | None = None) -> bool:
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    from .telegram_bot import TelegramApi
+    return TelegramApi(bot_token).send_message(chat_id, html_text, reply_markup)
+
+
+def _invoke_sender(sender, bot_token: str, chat_id: str, text: str, reply_markup: dict | None = None) -> bool:
+    """Call sender cleanly, passing reply_markup only if the callable accepts a 4th argument."""
     if reply_markup is not None:
-        body = json.dumps({
-            "chat_id": str(chat_id),
-            "text": html_text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": reply_markup,
-        }, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST",
-        )
-    else:
-        payload = urllib.parse.urlencode({
-            "chat_id": chat_id,
-            "text": html_text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        }).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read(65536))
-            return bool(isinstance(data, dict) and data.get("ok"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return False
+        try:
+            params = list(inspect.signature(sender).parameters.values())
+            accepts_markup = any(
+                p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for p in params
+            ) or len(params) >= 4
+        except (TypeError, ValueError):
+            accepts_markup = False
+        if accepts_markup:
+            return bool(sender(bot_token, chat_id, text, reply_markup))
+    return bool(sender(bot_token, chat_id, text))
 
 
 def _newly_stuck_items(ledger: dict, prev_state: dict) -> list[tuple[str, dict]]:
@@ -233,11 +247,12 @@ def notify_restore_changes(
     creds_path: Path = CREDS_FILE,
     state_path: Path = STATE_FILE,
     sender=send_telegram_message,
+    audio_sender=None,
 ) -> bool:
     from .pipeline import load_restore_config
 
     cfg = config if config is not None else load_restore_config()
-    if not cfg.get("telegram_enabled", False):
+    if effective_notify_level(cfg) != "all":
         return False
     creds = load_credentials(creds_path, cfg)
     if not creds:
@@ -246,15 +261,17 @@ def notify_restore_changes(
     message, next_state = build_delta_message(ledger, prev_state)
     if not message:
         if prev_state.get("tracks") != next_state.get("tracks"):
-            dump_json(state_path, next_state)
+            update_json_locked(state_path, lambda cur: {**cur, "schema": 1, "tracks": next_state["tracks"], "updated_at": now()})
         return False
     stuck_items = _newly_stuck_items(ledger, prev_state)
-    markup = _stuck_alert_markup(stuck_items) if sender is send_telegram_message else None
-    sent = sender(creds[0], creds[1], message, markup) if markup is not None else sender(creds[0], creds[1], message)
+    markup = _stuck_alert_markup(stuck_items)
+    sent = _invoke_sender(sender, creds[0], creds[1], message, markup)
     if sent:
-        if sender is send_telegram_message:
+        send_audio_fn = audio_sender
+        if send_audio_fn is None and sender is send_telegram_message:
             from .telegram_bot import TelegramApi
-            api = TelegramApi(creds[0])
+            send_audio_fn = TelegramApi(creds[0]).send_audio
+        if send_audio_fn is not None:
             for tid, item in stuck_items[:3]:
                 preview = item.get("preview_file")
                 if item.get("status") == "low_audio_quality" and preview and Path(preview).is_file():
@@ -271,16 +288,22 @@ def notify_restore_changes(
                             {"text": "🙈 Не восстанавливать", "callback_data": f"ignore:{tid}"},
                         ],
                     ]}
-                    api.send_audio(
-                        creds[1],
-                        Path(preview),
-                        caption=caption,
-                        title=str(item.get("title") or tid),
-                        performer=str(item.get("artist") or ""),
-                        reply_markup=preview_kb,
-                    )
-        next_state["last_sent_at"] = now()
-        dump_json(state_path, next_state)
+                    try:
+                        send_audio_fn(
+                            creds[1],
+                            Path(preview),
+                            caption=caption,
+                            title=str(item.get("title") or tid),
+                            performer=str(item.get("artist") or ""),
+                            reply_markup=preview_kb,
+                        )
+                    except Exception as exc:
+                        logger.warning("Не удалось отправить предпрослушку %s: %s", tid, exc)
+        sent_at = now()
+        update_json_locked(
+            state_path,
+            lambda cur: {**cur, "schema": 1, "tracks": next_state["tracks"], "updated_at": sent_at, "last_sent_at": sent_at},
+        )
         return True
     return False
 
@@ -298,7 +321,7 @@ def notify_critical_error(
     from .pipeline import load_restore_config
 
     cfg = config if config is not None else load_restore_config()
-    if not cfg.get("telegram_enabled", False):
+    if effective_notify_level(cfg) == "off":
         return False
     creds = load_credentials(creds_path, cfg)
     if not creds:
@@ -317,38 +340,104 @@ def notify_critical_error(
             pass
     text = f"<b>⚠️ Требуется внимание</b>\n{html.escape(message)}"
     markup = None
-    if kind == "token_expired" and sender is send_telegram_message:
+    if kind == "token_expired":
         markup = {"inline_keyboard": [[{"text": "🔑 Войти в Яндекс заново", "callback_data": "act:yandex_login"}]]}
-    sent = sender(creds[0], creds[1], text, markup) if markup is not None else sender(creds[0], creds[1], text)
+    elif kind == "monitor_silence":
+        markup = {"inline_keyboard": [[{"text": "🔄 Проверить сейчас", "callback_data": "act:update"}]]}
+    sent = _invoke_sender(sender, creds[0], creds[1], text, markup)
     if sent:
-        alerts = dict(state.get("critical_alerts") or {})
-        alerts[kind] = current.isoformat()
-        state["critical_alerts"] = alerts
-        dump_json(state_path, state)
+        def _record(cur: dict) -> dict:
+            alerts = dict(cur.get("critical_alerts") or {})
+            alerts[kind] = current.isoformat()
+            cur["critical_alerts"] = alerts
+            return cur
+        update_json_locked(state_path, _record, default={"schema": 1, "tracks": {}})
         return True
     return False
 
 
+def check_silence_alert(
+    *,
+    last_run_path: Path = MONITORING_DIR / "last-run.json",
+    config: dict | None = None,
+    creds_path: Path = CREDS_FILE,
+    state_path: Path = STATE_FILE,
+    threshold_hours: float = 72.0,
+    sender=send_telegram_message,
+    current_time: datetime | None = None,
+) -> bool:
+    """Alert the user if no successful catalog check occurred for >72h (sleep/broken scheduler)."""
+    last_run = read_json(last_run_path)
+    updated_at = str(last_run.get("updated_at") or "").strip()
+    if not updated_at:
+        return False
+    try:
+        last_dt = datetime.fromisoformat(updated_at)
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    now_dt = current_time or datetime.now(timezone.utc)
+    elapsed_hours = (now_dt - last_dt).total_seconds() / 3600.0
+    if elapsed_hours < threshold_hours:
+        return False
+    days = int(elapsed_hours // 24)
+    msg = (
+        f"Успешной проверки медиатеки не было уже {int(elapsed_hours)} ч (~{days} дн.). "
+        "Возможно, компьютер не просыпался или сбилось фоновое расписание. Нажми «Проверить сейчас» или проверь планировщик."
+    )
+    return notify_critical_error(
+        "monitor_silence",
+        msg,
+        config=config,
+        creds_path=creds_path,
+        state_path=state_path,
+        sender=sender,
+        cooldown_hours=24,
+    )
+
+
 def seed_state_from_ledger(ledger: dict | None, state_path: Path = STATE_FILE) -> None:
-    state = _read_state(state_path)
-    state["tracks"] = _snapshot_tracks(ledger or {})
-    state["updated_at"] = now()
-    dump_json(state_path, state)
+    snap = _snapshot_tracks(ledger or {})
+    update_json_locked(
+        state_path,
+        lambda cur: {**cur, "schema": 1, "tracks": snap, "updated_at": now()},
+        default={"schema": 1, "tracks": {}},
+    )
 
 
-def detect_chat_id(bot_token: str) -> str:
+def detect_chat_info(bot_token: str) -> dict | None:
+    """Inspect recent getUpdates and return chat_id + human-readable identity to prevent chat hijacking."""
     url = f"https://api.telegram.org/bot{bot_token.strip()}/getUpdates?limit=20"
     try:
         with urllib.request.urlopen(url, timeout=15) as resp:
             data = json.loads(resp.read(262144))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return ""
+        return None
     for upd in reversed(data.get("result") or []):
         msg = upd.get("message") or upd.get("edited_message") or {}
         chat = msg.get("chat") or {}
         if chat.get("id") is not None:
-            return str(chat["id"])
-    return ""
+            first = str(chat.get("first_name") or "").strip()
+            last = str(chat.get("last_name") or "").strip()
+            username = str(chat.get("username") or "").strip()
+            title = str(chat.get("title") or "").strip()
+            full_name = " ".join(p for p in (first, last) if p) or title or "Без имени"
+            display = f"{full_name} (@{username})" if username else full_name
+            return {
+                "chat_id": str(chat["id"]),
+                "username": username,
+                "first_name": first,
+                "last_name": last,
+                "title": title,
+                "display_name": display,
+            }
+    return None
+
+
+def detect_chat_id(bot_token: str) -> str:
+    info = detect_chat_info(bot_token)
+    return info["chat_id"] if info else ""
 
 
 def _seed_current_project_ledger(state_path: Path = STATE_FILE) -> None:
@@ -383,9 +472,10 @@ def main(argv=None) -> int:
     parser.add_argument("--disable", action="store_true", help="Отключить Telegram-уведомления")
     args = parser.parse_args(argv)
     safe_umask(0o077)
+    configure_logging()
 
     if args.disable:
-        cfg = save_restore_config({**load_restore_config(), "telegram_enabled": False})
+        cfg = save_restore_config({**load_restore_config(), "telegram_enabled": False, "telegram_notify_level": "off"})
         print("Telegram-уведомления отключены.", json.dumps(cfg, ensure_ascii=False))
         return 0
 
@@ -434,13 +524,28 @@ def main(argv=None) -> int:
         if not chat_id:
             print("2. Открой своего бота в Telegram, нажми Start (/start) и затем нажми Enter здесь.")
             manual = input("Нажми Enter для автоопределения (или введи chat_id вручную): ").strip()
-            chat_id = manual or detect_chat_id(token)
+            if manual:
+                chat_id = manual
+            else:
+                info = detect_chat_info(token)
+                if info:
+                    print(f"Найден чат: {info['display_name']} (chat_id={info['chat_id']})")
+                    confirm = input("Это твой чат? Подтвердить привязку? [Д/н]: ").strip().lower()
+                    if confirm in ("", "д", "да", "y", "yes"):
+                        chat_id = info["chat_id"]
+                    else:
+                        chat_id = input("Введи свой chat_id вручную (или Enter для отмены): ").strip()
         if not chat_id:
-            print("Не удалось определить chat_id. Убедись, что нажал Start в чате с ботом, и повтори.")
+            print("Не удалось определить или подтвердить chat_id. Убедись, что нажал Start в чате с ботом, и повтори.")
             return 1
 
     save_credentials(token, chat_id, CREDS_FILE)
-    save_restore_config({**load_restore_config(), "telegram_enabled": True, "telegram_chat_id": chat_id})
+    save_restore_config({
+        **load_restore_config(),
+        "telegram_enabled": True,
+        "telegram_notify_level": "all",
+        "telegram_chat_id": chat_id,
+    })
     _seed_current_project_ledger(STATE_FILE)
     api = TelegramApi(token)
     api.set_commands()

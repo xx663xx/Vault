@@ -58,8 +58,12 @@ def private_write(path: Path, data: bytes):
         temp.unlink(missing_ok=True)
 
 
-def dump_json(path, value):
-    private_write(Path(path), (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+def dump_json(path, value, *, compact: bool = False):
+    if compact:
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    else:
+        payload = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    private_write(Path(path), payload.encode("utf-8"))
 
 
 def file_sha256(path):
@@ -140,7 +144,7 @@ class Http:
 def start_device_login(http) -> dict:
     """Request a Yandex OAuth device code and validate the verification URL."""
     code = http.json(OAUTH + "/device/code", {
-        "client_id": CLIENT_ID, "device_id": secrets.token_hex(8), "device_name": "Local Music Export",
+        "client_id": CLIENT_ID, "device_id": secrets.token_hex(8), "device_name": "Vault",
     }, oauth=True)
     required = ("device_code", "user_code", "verification_url", "expires_in")
     if not isinstance(code, dict) or any(not code.get(k) for k in required):
@@ -203,7 +207,7 @@ class Yandex:
         response = self.http.json(API + path, data, {
             "Authorization": "OAuth " + self.token,
             "X-Yandex-Music-Client": "WindowsPhone/3.17",
-            "User-Agent": "LocalMusicExport/0.1",
+            "User-Agent": "Vault/0.2",
         })
         if not isinstance(response, dict) or "result" not in response or response.get("error"):
             raise ApiError("Сервис вернул ошибку или неизвестную структуру ответа.")

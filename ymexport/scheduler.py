@@ -2,26 +2,22 @@
 from __future__ import annotations
 
 import argparse
-import json
+import logging
 import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .logging_utils import configure_logging, rotate_file_logs
 from .paths import PROJECT_ROOT, configured_timezone, local_timezone
 from .platform_utils import file_lock, hidden_subprocess_kwargs, safe_umask, send_os_notification
+from .storage import read_json
 from .transport import dump_json
 
+logger = logging.getLogger("ymexport.scheduler")
 RETRY_SECONDS = 3600
 NOTIFY_COOLDOWN_SECONDS = 24 * 3600
-
-
-def read_json(path):
-    try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
-    except (FileNotFoundError, ValueError, OSError):
-        return {}
 
 
 def parse_time(value):
@@ -63,9 +59,10 @@ def _maybe_notify_failure(
     project: Path | None = None,
 ) -> dict:
     failures = int(status.get('consecutive_failures') or 0)
-    if result == 0:
-        status['consecutive_failures'] = 0
-        status.pop('last_error_alert', None)
+    if result in (0, 42):
+        if result == 0:
+            status['consecutive_failures'] = 0
+            status.pop('last_error_alert', None)
         return status
     failures += 1
     status['consecutive_failures'] = failures
@@ -99,8 +96,8 @@ def _maybe_notify_failure(
             creds_path=creds_path,
             state_path=tg_state_path,
         ) or sent
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning('Не удалось отправить критическое уведомление в Telegram: %s', exc)
     if sent:
         status['last_notified_at'] = current.isoformat()
     return status
@@ -130,7 +127,8 @@ def execute(project=PROJECT_ROOT, force=False, clock=None, runner=subprocess.run
                 status.pop(field, None)
             dump_json(status_path, status)
             log_path = output / 'scheduled-run.log'
-            # A single bounded log, rather than a new file for every day.
+            # Rotate previous scheduled logs (keep last 6 runs) so earlier errors remain inspectable.
+            rotate_file_logs(log_path, keep=6)
             with log_path.open('w', encoding='utf-8') as log:
                 log.write('Начало проверки: ' + current.isoformat() + '\n')
                 log.flush()
@@ -168,6 +166,7 @@ def main(argv=None):
     parser.add_argument('--force', action='store_true', help='Однократная проверка без учета срока')
     args = parser.parse_args(argv)
     safe_umask(0o077)
+    configure_logging()
     try:
         return execute(force=args.force)
     except (OSError, ValueError) as exc:

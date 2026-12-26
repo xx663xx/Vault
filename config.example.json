@@ -10,5 +10,6 @@
   "ytdlp_auto_update_days": 30,
   "upgrade_ugc_to_yandex_catalog": true,
   "telegram_enabled": false,
+  "telegram_notify_level": "all",
   "telegram_chat_id": ""
 }

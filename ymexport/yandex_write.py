@@ -52,7 +52,7 @@ class YandexWriteClient:
         headers = {
             "Authorization": "OAuth " + self.token,
             "X-Yandex-Music-Client": "YandexMusicDesktopAppMacOS/5.52.0",
-            "User-Agent": "LocalMusicRestore/0.2",
+            "User-Agent": "Vault/0.2",
         }
         if extra:
             headers.update(extra)
@@ -241,7 +241,7 @@ class YandexWriteClient:
             raise ApiError("Сервер не вернул адрес загрузки или ID нового трека.")
         return res
 
-    def ugc_upload_file(self, post_target: str, file_path: Path, filename: str | None = None) -> str:
+    def ugc_upload_file(self, post_target: str, file_path: Path, filename: str | None = None, *, attempts: int = 3) -> str:
         url = safe_upload_url(post_target)
         path = Path(file_path)
         payload = path.read_bytes()
@@ -249,21 +249,22 @@ class YandexWriteClient:
         request = urllib.request.Request(
             url,
             data=body,
-            headers={"Content-Type": content_type, "User-Agent": "LocalMusicRestore/0.2"},
+            headers={"Content-Type": content_type, "User-Agent": "Vault/0.2"},
             method="POST",
         )
         opener = urllib.request.build_opener(NoRedirect())
-        for attempt in range(3):
+        max_attempts = max(1, int(attempts))
+        for attempt in range(max_attempts):
             try:
                 with opener.open(request, timeout=180) as response:
                     return response.read(65536).decode("utf-8", errors="ignore")
             except urllib.error.HTTPError as exc:
-                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == max_attempts - 1:
                     raise ApiError(f"Ошибка загрузки файла HTTP {exc.code}.", exc.code) from None
                 self.sleep(2 ** attempt)
             except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError,
                     OSError, http.client.HTTPException):
-                if attempt == 2:
+                if attempt == max_attempts - 1:
                     raise ApiError("Не удалось отправить аудиофайл на сервер Яндекса.") from None
                 self.sleep(2 ** attempt)
         raise ApiError("Не удалось отправить аудиофайл на сервер Яндекса.")

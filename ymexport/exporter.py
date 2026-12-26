@@ -162,6 +162,7 @@ class Exporter:
         *,
         fast_monitor=False,
         known_tracks=None,
+        known_collections=None,
         read_workers=4,
     ):
         self.api = api
@@ -171,6 +172,9 @@ class Exporter:
         self.audio_workers = audio_workers
         self.fast_monitor = fast_monitor
         self.known_tracks = known_tracks or {}
+        self.known_collections = {
+            str(c.get("id")): c for c in (known_collections or []) if isinstance(c, dict) and c.get("id")
+        }
         self.read_workers = max(1, int(read_workers))
         self.extra = extra_playlists or []
         self.issues = []
@@ -224,8 +228,12 @@ class Exporter:
         uid = str((account.get("account") or {}).get("uid", ""))
         if not uid:
             raise ApiError("Не удалось получить ID аккаунта.")
-        identity_file = self.snapshot.path / "account.json"
-        if identity_file.exists() and json.loads(identity_file.read_text(encoding="utf-8"))["uid"] != uid:
+        existing_account = self.snapshot.load("account.json") if hasattr(self.snapshot, "load") else None
+        if existing_account is None and getattr(self.snapshot, "path", None) is not None:
+            identity_file = self.snapshot.path / "account.json"
+            if identity_file.exists():
+                existing_account = json.loads(identity_file.read_text(encoding="utf-8"))
+        if isinstance(existing_account, dict) and existing_account.get("uid") != uid:
             raise ApiError("Этот снимок принадлежит другому аккаунту. Начни новый экспорт.")
         self.snapshot.save("account.json", {"uid": uid})
         self.notify("Читаю лайки и списки плейлистов...")
@@ -243,6 +251,7 @@ class Exporter:
         owned = self.read("playlists:start", user + "/playlists/list")
         saved = self.read("saved:start", user + "/likes/playlists")
         specs = {}
+        inventory_meta: dict[tuple[str, str], dict] = {}
         for origin, values in (("owned", owned), ("saved", saved)):
             if not isinstance(values, list):
                 self.issue("invalid_inventory", origin, "Не получен полный список плейлистов.", True)
@@ -253,24 +262,66 @@ class Exporter:
                     self.issue("unknown_playlist", origin, "Не удалось определить владельца и ID плейлиста.", True)
                     continue
                 specs.setdefault(identity, []).append(origin)
+                raw_pl = item.get("playlist", item) if isinstance(item, dict) else {}
+                if isinstance(raw_pl, dict):
+                    inventory_meta.setdefault(identity, raw_pl)
         for uid_extra, kind in self.extra:
             specs.setdefault((str(uid_extra), str(kind)), []).append("manual")
         self.saved_playlist_specs = specs
         spec_items = list(specs.items())
+
+        # In fast_monitor mode, reuse saved playlist track references if revision & trackCount are unchanged.
+        reused_playlists: dict[str, dict] = {}
+        to_fetch_items = []
+        for item in spec_items:
+            (owner, kind), origins = item
+            cid = owner + ":" + kind
+            inv = inventory_meta.get((owner, kind)) or {}
+            prev_col = self.known_collections.get(cid)
+            if (
+                self.fast_monitor
+                and prev_col
+                and not prev_col.get("read_failed")
+                and isinstance(prev_col.get("cached_refs"), list)
+                and inv.get("revision") is not None
+                and prev_col.get("revision") == inv.get("revision")
+                and inv.get("trackCount") is not None
+                and prev_col.get("declared_count") == inv.get("trackCount")
+                and len(prev_col["cached_refs"]) == int(inv.get("trackCount"))
+            ):
+                reused_refs = [
+                    {"id": pair[0], **({"albumId": pair[1]} if len(pair) > 1 and pair[1] else {})}
+                    for pair in prev_col["cached_refs"]
+                    if isinstance(pair, (list, tuple)) and pair and pair[0]
+                ]
+                if len(reused_refs) == int(inv.get("trackCount")):
+                    reused_playlists[cid] = {
+                        "title": inv.get("title") or prev_col.get("title") or cid,
+                        "revision": inv.get("revision"),
+                        "trackCount": inv.get("trackCount"),
+                        "description": inv.get("description", prev_col.get("description")),
+                        "visibility": inv.get("visibility", prev_col.get("visibility")),
+                        "tracks": reused_refs,
+                    }
+                    continue
+            to_fetch_items.append(item)
+
         fetched_playlists = {}
-        if self.fast_monitor and self.read_workers > 1 and len(spec_items) > 1:
-            self.notify(f"Читаю {len(spec_items)} плейлистов в {self.read_workers} потока...")
+        if self.fast_monitor and self.read_workers > 1 and len(to_fetch_items) > 1:
+            self.notify(f"Читаю {len(to_fetch_items)} плейлистов в {self.read_workers} потока...")
             def _fetch_pl(item):
                 (owner, kind), _ = item
                 cid = owner + ":" + kind
                 path = "/users/" + segment(owner) + "/playlists/" + segment(kind)
                 return cid, self.read("playlist:" + cid + ":start", path)
             with ThreadPoolExecutor(max_workers=self.read_workers) as pool:
-                for cid, playlist in pool.map(_fetch_pl, spec_items):
+                for cid, playlist in pool.map(_fetch_pl, to_fetch_items):
                     fetched_playlists[cid] = playlist
         for (owner, kind), origins in spec_items:
             cid = owner + ":" + kind
-            if cid in fetched_playlists:
+            if cid in reused_playlists:
+                playlist = reused_playlists[cid]
+            elif cid in fetched_playlists:
                 playlist = fetched_playlists[cid]
             else:
                 self.notify(f"Читаю плейлист {cid}...")
@@ -285,12 +336,15 @@ class Exporter:
                 self.issue("playlist_tracks_missing", cid, "В ответе отсутствует список записей плейлиста.", True)
                 items = []
             self.check_pagination(playlist, cid, len(items))
-            collection = self.collection(cid, playlist.get("title") or cid, items, {
+            extra_spec = {
                 "owner_uid": owner, "kind": kind, "origins": origins,
                 "revision": playlist.get("revision"), "declared_count": playlist.get("trackCount"),
                 "description": playlist.get("description"), "visibility": playlist.get("visibility"),
                 "source_playlist": {k: v for k, v in playlist.items() if k != "tracks"},
-            })
+            }
+            if self.fast_monitor:
+                extra_spec["cached_refs"] = [list(track_identity(ref)) for ref in items]
+            collection = self.collection(cid, playlist.get("title") or cid, items, extra_spec)
             if collection["declared_count"] is None or collection["declared_count"] != len(items):
                 self.issue("count_mismatch", cid, "Число полученных записей не подтверждено счетчиком плейлиста.", True)
 

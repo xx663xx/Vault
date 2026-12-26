@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import html
+import inspect
 import json
+import logging
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .archive import now
 from .exporter import base_id
+from .logging_utils import configure_logging
 from .paths import (
     CONFIG_FILE,
     MANUAL_FILES_DIR,
@@ -25,9 +28,13 @@ from .paths import (
     TOKEN_FILE,
     configured_timezone,
 )
+from .storage import LockBusyError, read_json, read_json_cached, update_json_locked
 from .transport import ApiError, Http, Yandex, dump_json, poll_device_login, start_device_login
 
+logger = logging.getLogger("ymexport.telegram_bot")
+
 URL_RE = re.compile(r"https?://\S+", re.I)
+EXPLICIT_TRACK_ID_RE = re.compile(r"\bID\s*[:#]?\s*(\d{3,})\b", re.I)
 TRACK_ID_MSG_RE = re.compile(r"(?:^|\bID\s*[:#]?\s*)(\d{3,})", re.I)
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus", ".aac", ".aiff"}
 MAX_TG_FILE_BYTES = 20 * 1024 * 1024
@@ -59,6 +66,16 @@ ORIGIN_NAMES = {
 }
 
 
+class TelegramApiError(Exception):
+    """Structured Telegram Bot API error preserving HTTP status and Telegram description."""
+
+    def __init__(self, description: str, status: int | None = None, retry_after: int | None = None):
+        super().__init__(description)
+        self.status = status
+        self.description = description
+        self.retry_after = retry_after
+
+
 def _encode_multipart_fields(fields: dict[str, str], file_field: str, filename: str, payload: bytes, content_type: str):
     boundary = "----VaultTg" + uuid.uuid4().hex
     parts: list[bytes] = []
@@ -87,8 +104,17 @@ class TelegramApi:
 
     def __init__(self, bot_token: str):
         self.bot_token = bot_token.strip()
+        self.last_error: tuple[int | None, str] | None = None
 
-    def call(self, method: str, payload: dict | None = None, *, timeout: int = 20) -> dict | None:
+    def call(
+        self,
+        method: str,
+        payload: dict | None = None,
+        *,
+        timeout: int = 20,
+        raise_on_error: bool = False,
+    ) -> dict | None:
+        self.last_error = None
         url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -97,11 +123,40 @@ class TelegramApi:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read(1024 * 1024))
-                return data if isinstance(data, dict) else None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                if isinstance(data, dict):
+                    if not data.get("ok"):
+                        code = data.get("error_code")
+                        desc = str(data.get("description") or "Telegram API error")
+                        retry_after = (data.get("parameters") or {}).get("retry_after")
+                        self.last_error = (code, desc)
+                        if raise_on_error:
+                            raise TelegramApiError(desc, status=code, retry_after=retry_after)
+                    return data
+                return None
+        except urllib.error.HTTPError as exc:
+            desc = f"HTTP {exc.code}"
+            retry_after = None
+            try:
+                err_data = json.loads(exc.read(65536))
+                if isinstance(err_data, dict):
+                    desc = str(err_data.get("description") or desc)
+                    retry_after = (err_data.get("parameters") or {}).get("retry_after")
+            except (OSError, ValueError):
+                pass
+            self.last_error = (exc.code, desc)
+            if "message is not modified" not in desc.lower():
+                logger.warning("Telegram API %s HTTP %s: %s", method, exc.code, desc)
+            if raise_on_error:
+                raise TelegramApiError(desc, status=exc.code, retry_after=retry_after) from None
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            self.last_error = (None, str(exc))
+            logger.warning("Telegram API %s error: %s", method, exc)
+            if raise_on_error:
+                raise TelegramApiError(str(exc), status=None) from None
             return None
 
-    def send_message(self, chat_id: str, text: str, reply_markup: dict | None = None) -> bool:
+    def send_message_returning_id(self, chat_id: str, text: str, reply_markup: dict | None = None) -> int | None:
         payload: dict = {
             "chat_id": str(chat_id),
             "text": text,
@@ -111,7 +166,13 @@ class TelegramApi:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         res = self.call("sendMessage", payload)
-        return bool(res and res.get("ok"))
+        if res and res.get("ok") and isinstance(res.get("result"), dict):
+            mid = res["result"].get("message_id")
+            return int(mid) if mid is not None else None
+        return None
+
+    def send_message(self, chat_id: str, text: str, reply_markup: dict | None = None) -> bool:
+        return self.send_message_returning_id(chat_id, text, reply_markup) is not None
 
     def edit_message(self, chat_id: str, message_id: int, text: str, reply_markup: dict | None = None) -> bool:
         payload: dict = {
@@ -124,7 +185,11 @@ class TelegramApi:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         res = self.call("editMessageText", payload)
-        return bool(res and res.get("ok"))
+        if res and res.get("ok"):
+            return True
+        if self.last_error and self.last_error[0] == 400 and "message is not modified" in self.last_error[1].lower():
+            return True
+        return False
 
     def answer_callback(self, callback_id: str, text: str = "") -> bool:
         payload: dict = {"callback_query_id": str(callback_id)}
@@ -194,11 +259,17 @@ class TelegramApi:
         except (urllib.error.URLError, TimeoutError, OSError):
             return None
 
-    def get_updates(self, *, offset: int | None = None, timeout: int = 0) -> list[dict]:
+    def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        timeout: int = 0,
+        raise_on_error: bool = False,
+    ) -> list[dict]:
         payload: dict = {"limit": 50, "timeout": int(timeout), "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = int(offset)
-        res = self.call("getUpdates", payload, timeout=max(20, int(timeout) + 15))
+        res = self.call("getUpdates", payload, timeout=max(20, int(timeout) + 15), raise_on_error=raise_on_error)
         if not res or not res.get("ok"):
             return []
         items = res.get("result")
@@ -208,21 +279,10 @@ class TelegramApi:
         return bool(self.call("setMyCommands", {
             "commands": [
                 {"command": "menu", "description": "Главное меню"},
-                {"command": "history", "description": "История последних событий"},
-                {"command": "settings", "description": "Настройки Vault"},
                 {"command": "update", "description": "Проверить медиатеку сейчас"},
-                {"command": "gray", "description": "Ранее пропавшие треки"},
                 {"command": "help", "description": "Справка"},
             ]
         }))
-
-
-def _read_json(path: Path) -> dict:
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError, OSError):
-        return {}
 
 
 def save_manual_source(
@@ -232,17 +292,20 @@ def save_manual_source(
     skip_quality_check: bool = False,
     library_dir: Path = MANUAL_FILES_DIR,
 ) -> Path:
-    """Persist a manual track URL into data/manual-files/manual-sources.json."""
+    """Persist a manual track URL into data/manual-files/manual-sources.json under a file lock."""
     library_dir = Path(library_dir)
     library_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = library_dir / "manual-sources.json"
-    data = _read_json(path)
     tid = base_id(track_id.strip())
-    if skip_quality_check:
-        data[tid] = {"url": url.strip(), "cover_url": "", "skip_quality_check": True}
-    else:
-        data[tid] = url.strip()
-    dump_json(path, data)
+
+    def _mutate(data: dict) -> dict:
+        if skip_quality_check:
+            data[tid] = {"url": url.strip(), "cover_url": "", "skip_quality_check": True}
+        else:
+            data[tid] = url.strip()
+        return data
+
+    update_json_locked(path, _mutate)
     return path
 
 
@@ -253,48 +316,90 @@ def save_manual_file(
     skip_quality_check: bool = True,
     library_dir: Path = MANUAL_FILES_DIR,
 ) -> Path:
-    """Bind a local audio file (e.g. forwarded via Telegram or approved preview) to a track ID."""
+    """Bind a local audio file (forwarded via Telegram or approved preview) to a track ID under a file lock."""
     library_dir = Path(library_dir)
     library_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = library_dir / "manual-sources.json"
-    data = _read_json(path)
     tid = base_id(track_id.strip())
-    data[tid] = {"file": str(Path(file_path).resolve()), "cover_url": "", "skip_quality_check": bool(skip_quality_check)}
-    dump_json(path, data)
+
+    def _mutate(data: dict) -> dict:
+        data[tid] = {"file": str(Path(file_path).resolve()), "cover_url": "", "skip_quality_check": bool(skip_quality_check)}
+        return data
+
+    update_json_locked(path, _mutate)
     return path
 
 
-def _parse_manual_link_text(text: str, *, default_track_id: str = "", reply_text: str = "") -> tuple[str, str, bool] | None:
-    """Extract (track_id, url, skip_quality_check) from a direct message or reply."""
+def _parse_manual_link_text(
+    text: str,
+    *,
+    default_track_id: str = "",
+    reply_text: str = "",
+    known_ids: set[str] | None = None,
+) -> tuple[str, str, bool] | None:
+    """Extract (track_id, url, skip_quality_check). Selected track takes priority over caption numbers."""
     url_match = URL_RE.search(text or "")
     if not url_match:
         return None
     url = url_match.group(0).rstrip(".,);]")
     skip_q = bool(re.search(r"\b(force|skip)\b", text or "", re.I))
     before = (text or "")[:url_match.start()].strip()
-    id_match = re.search(r"\b(\d{3,})\b", before)
-    tid = id_match.group(1) if id_match else ""
+
+    # 1. Explicit track selected by button takes top priority unless user explicitly wrote "ID <num>".
+    explicit_m = EXPLICIT_TRACK_ID_RE.search(before)
+    tid = base_id(explicit_m.group(1)) if explicit_m else ""
     if not tid and default_track_id:
-        tid = default_track_id
+        tid = base_id(default_track_id)
+    if not tid and before:
+        # Accept bare number before URL only if it matches known_ids (or no catalog filter provided).
+        for m in re.finditer(r"\b(\d{3,})\b", before):
+            cand = base_id(m.group(1))
+            if known_ids is None or cand in known_ids:
+                tid = cand
+                break
+        if not tid and known_ids is None:
+            m = re.search(r"\b(\d{3,})\b", before)
+            if m:
+                tid = base_id(m.group(1))
     if not tid and reply_text:
         m = TRACK_ID_MSG_RE.search(reply_text)
         if m:
-            tid = m.group(1)
+            tid = base_id(m.group(1))
     if not tid:
         return None
-    return base_id(tid), url, skip_q
+    return tid, url, skip_q
 
 
-def _extract_track_id_from_text(text: str, *, default_track_id: str = "", reply_text: str = "") -> str:
-    m = re.search(r"\b(\d{3,})\b", text or "")
-    if m:
-        return base_id(m.group(1))
+def _extract_track_id_from_text(
+    text: str,
+    *,
+    default_track_id: str = "",
+    reply_text: str = "",
+    known_ids: set[str] | None = None,
+) -> str:
+    """Resolve track ID for forwarded audio. Selected track ALWAYS beats caption numbers like '2024' or '320 kbps'."""
     if default_track_id:
         return base_id(default_track_id)
+    explicit_m = EXPLICIT_TRACK_ID_RE.search(text or "")
+    if explicit_m:
+        cand = base_id(explicit_m.group(1))
+        if known_ids is None or cand in known_ids:
+            return cand
     if reply_text:
         rm = TRACK_ID_MSG_RE.search(reply_text)
         if rm:
-            return base_id(rm.group(1))
+            cand = base_id(rm.group(1))
+            if known_ids is None or cand in known_ids:
+                return cand
+    # Bare number in caption: only accept if validated against known track IDs (never '2024' or '320').
+    stripped = (text or "").strip()
+    if known_ids is not None:
+        for m in re.finditer(r"\b(\d{3,})\b", stripped):
+            cand = base_id(m.group(1))
+            if cand in known_ids:
+                return cand
+    elif re.fullmatch(r"\d{3,}", stripped):
+        return base_id(stripped)
     return ""
 
 
@@ -357,9 +462,13 @@ class TelegramBotController:
         sched_status_path: Path = SCHEDULER_STATUS_FILE,
         update_runner=None,
         restore_runner=None,
+        playlist_restorer=None,
         scheduler_sync_fn=None,
         login_starter=None,
         login_poller=None,
+        inside_monitor: bool = False,
+        wait_background: bool = False,
+        clock=None,
     ):
         self.api = api
         self.chat_id = str(chat_id)
@@ -372,13 +481,57 @@ class TelegramBotController:
         self.sched_status_path = Path(sched_status_path)
         self.update_runner = update_runner or self._default_update_runner
         self.restore_runner = restore_runner or self._default_restore_runner
+        self.playlist_restorer = playlist_restorer or self._default_playlist_restorer
         self.scheduler_sync_fn = scheduler_sync_fn or self._default_scheduler_sync
         self.login_starter = login_starter or (lambda: start_device_login(Http()))
         self.login_poller = login_poller or (lambda code: poll_device_login(Http(), code, max_wait=300.0))
+        self.inside_monitor = bool(inside_monitor)
+        self.wait_background = bool(wait_background)
+        self.clock = clock
         self._login_lock = threading.Lock()
         self._login_active = False
-        self._bulk_lock = threading.Lock()
-        self._bulk_active = False
+        self._op_lock = threading.Lock()
+        self._active_op: str | None = None
+        self._exact_handlers = {
+            "noop": self._cb_noop,
+            "menu:home": self._cb_menu_home,
+            "menu:queue": self._cb_menu_queue,
+            "menu:status": self._cb_menu_queue,
+            "menu:links": self._cb_menu_queue,
+            "menu:history": self._cb_menu_history,
+            "menu:settings": self._cb_menu_settings,
+            "menu:auto_preview": self._cb_menu_auto_preview,
+            "menu:time": self._cb_menu_time,
+            "menu:tz": self._cb_menu_tz,
+            "menu:help": self._cb_menu_help,
+            "menu:deleted_playlists": self._cb_menu_deleted_playlists,
+            "gray_all_confirm": self._cb_gray_all_confirm,
+            "act:restore_gray_all": self._cb_restore_gray_all,
+            "act:yandex_login": self._cb_yandex_login,
+            "act:update": self._cb_update,
+            "act:restore": self._cb_restore_queue,
+            "set:cycle:retry": self._cb_cycle_retry,
+            "set:cycle:cookies": self._cb_cycle_cookies,
+            "set:cycle:notify_level": self._cb_cycle_notify_level,
+        }
+        self._prefix_handlers = (
+            ("track:", self._cb_track),
+            ("gray:", self._cb_gray_page),
+            ("graypick:", self._cb_gray_pick),
+            ("linkpick:", self._cb_link_pick),
+            ("ignore:", self._cb_ignore),
+            ("unignore:", self._cb_unignore),
+            ("send_preview:", self._cb_send_preview),
+            ("approve_preview:", self._cb_approve_preview),
+            ("set:toggle:", self._cb_set_toggle),
+            ("set:hour_delta:", self._cb_set_hour_delta),
+            ("set:hour:", self._cb_set_hour),
+            ("set:tz:", self._cb_set_tz),
+            ("act:restore_one:", self._cb_restore_one),
+            ("act:apply_one:", self._cb_apply_one),
+            ("delpl_confirm:", self._cb_deleted_playlist_confirm),
+            ("act:restore_playlist:", self._cb_restore_playlist),
+        )
 
     def _cfg(self) -> dict:
         from .pipeline import load_restore_config
@@ -389,30 +542,40 @@ class TelegramBotController:
         return save_restore_config({**self._cfg(), **patch}, self.config_path)
 
     def _tg_state(self) -> dict:
-        data = _read_json(self.tg_state_path)
+        data = read_json(self.tg_state_path)
         data.setdefault("schema", 1)
         data.setdefault("tracks", {})
         return data
 
-    def _save_tg_state(self, state: dict) -> None:
-        state["updated_at"] = now()
-        dump_json(self.tg_state_path, state)
+    def _update_tg_state(self, mutator) -> dict:
+        def _wrapped(cur: dict) -> dict:
+            cur.setdefault("schema", 1)
+            cur.setdefault("tracks", {})
+            updated = mutator(cur)
+            result = cur if updated is None else updated
+            result["updated_at"] = now()
+            return result
+        return update_json_locked(self.tg_state_path, _wrapped, default={"schema": 1, "tracks": {}})
 
     def _ledger(self) -> dict:
-        return _read_json(self.queue_dir / "restore-state.json")
-
-    def _save_ledger(self, ledger: dict) -> None:
-        ledger["updated_at"] = now()
-        dump_json(self.queue_dir / "restore-state.json", ledger)
+        return read_json(self.queue_dir / "restore-state.json")
 
     def _catalog_state(self) -> dict:
-        return _read_json(self.state_path)
+        return read_json_cached(self.state_path)
+
+    def _known_track_ids(self) -> set[str]:
+        ids: set[str] = set()
+        for tid in (self._ledger().get("tracks") or {}):
+            ids.add(base_id(tid))
+        for tid in (self._catalog_state().get("tracks") or {}):
+            ids.add(base_id(tid))
+        return ids
 
     def _last_run(self) -> dict:
-        return _read_json(self.state_path.parent / "last-run.json")
+        return read_json(self.state_path.parent / "last-run.json")
 
     def _sched_status(self) -> dict:
-        return _read_json(self.sched_status_path)
+        return read_json(self.sched_status_path)
 
     def _default_scheduler_sync(self) -> bool:
         from .os_scheduler import sync_scheduler_if_installed
@@ -422,26 +585,81 @@ class TelegramBotController:
         from .monitor import main as monitor_main
         rc = monitor_main([])
         if rc == 0:
-            return True, "Проверка завершена."
+            lr = self._last_run()
+            new_ev = int(lr.get("new_events") or 0)
+            stuck = len(self._stuck_tracks())
+            parts = ["✅ Проверка завершена"]
+            if new_ev:
+                parts.append(f"новых событий: {new_ev}")
+            if stuck:
+                parts.append(f"требуют внимания: {stuck}")
+            return True, " · ".join(parts) + "."
         if rc == 41:
-            return False, "Нужно заново войти в Яндекс Музыку. Нажми «Войти в Яндекс» в главном меню."
-        return False, f"Проверка завершилась с кодом {rc}. Подробности в data/monitoring/scheduled-run.log."
+            return False, "🔑 Нужен повторный вход в Яндекс Музыку. Нажми «Войти в Яндекс» в главном меню."
+        if rc == 42:
+            return False, "⏳ Сейчас уже идет другая проверка или восстановление. Дождись завершения."
+        if rc == 2:
+            return False, "⚠️ Каталог обновлен, но конвейер восстановления завершился с ошибкой. Подробности в data/monitoring/vault.log."
+        return False, f"⚠️ Проверка завершилась с кодом {rc}. Подробности в data/monitoring/vault.log."
 
-    def _default_restore_runner(self, track_id: str | None = None, *, include_existing: bool = False) -> tuple[bool, str]:
+    def _call_restore_runner(
+        self,
+        track_id: str | None = None,
+        *,
+        include_existing: bool = False,
+        apply_writes: bool | None = None,
+        force_retry: bool = False,
+    ) -> tuple[bool, str]:
+        """Invoke restore_runner while passing only keyword arguments it accepts (supports test stubs)."""
+        kwargs: dict = {}
+        try:
+            params = inspect.signature(self.restore_runner).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_varkw or "include_existing" in params:
+                kwargs["include_existing"] = include_existing
+            if has_varkw or "apply_writes" in params:
+                kwargs["apply_writes"] = apply_writes
+            if has_varkw or "force_retry" in params:
+                kwargs["force_retry"] = force_retry
+        except (TypeError, ValueError):
+            pass
+        return self.restore_runner(track_id, **kwargs)
+
+    def _default_restore_runner(
+        self,
+        track_id: str | None = None,
+        *,
+        include_existing: bool = False,
+        apply_writes: bool | None = None,
+        force_retry: bool = False,
+    ) -> tuple[bool, str]:
         from .restore import main as restore_main
-        argv = ["--apply", "--force-retry"]
+
+        should_apply = bool(self._cfg().get("auto_restore_real_playlists", False)) if apply_writes is None else bool(apply_writes)
+        argv: list[str] = []
+        if should_apply:
+            argv.append("--apply")
+        if force_retry:
+            argv.append("--force-retry")
         if include_existing:
             argv.append("--include-existing-unavailable")
         if track_id:
             argv += ["--track-id", str(track_id)]
         try:
             rc = restore_main(argv)
+            if rc == 42:
+                return False, "⏳ Сейчас уже выполняется другая операция Vault. Дождись завершения."
             if rc == 0:
                 if track_id:
                     item = (self._ledger().get("tracks") or {}).get(str(track_id)) or {}
                     st = item.get("status")
                     if st == "restored":
                         return True, f"✅ Трек {item.get('artist', '')} – {item.get('title', track_id)} восстановлен."
+                    if not should_apply and st in ("ready", "copy_ready"):
+                        return True, (
+                            f"✅ Копия для «{item.get('artist', '')} – {item.get('title', track_id)}» найдена и готова. "
+                            "Автовосстановление выключено, поэтому в плейлисты трек еще не записан."
+                        )
                     err = item.get("last_error") or _short_problem_tag(item)
                     return False, f"Трек {track_id}: {err}"
                 if include_existing:
@@ -449,20 +667,69 @@ class TelegramBotController:
                     if stuck:
                         return True, f"Массовое восстановление завершено. Требуют внимания: {stuck}."
                     return True, "✅ Массовое восстановление завершено. Все найденные треки добавлены в плейлисты."
-                return True, "Восстановление завершено."
-            return False, f"Восстановление завершилось с кодом {rc}."
+                if not should_apply:
+                    return True, "✅ Поиск завершен (режим только чтение: автовосстановление выключено)."
+                return True, "✅ Восстановление завершено."
+            return False, f"⚠️ Восстановление завершилось с кодом {rc}."
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
-            return (code == 0), ("Готово." if code == 0 else "Не удалось выполнить восстановление. Проверь токен и каталог.")
+            if code == 42:
+                return False, "⏳ Сейчас уже выполняется другая операция Vault. Дождись завершения."
+            if code == 0:
+                return True, "✅ Готово."
+            return False, "⚠️ Не удалось выполнить восстановление. Подробности в data/monitoring/vault.log."
+
+    def _default_playlist_restorer(self, playlist_id: str) -> tuple[bool, str]:
+        from .pipeline import load_ledger, restore_deleted_playlist
+        from .storage import read_yandex_token
+        from .yandex_write import YandexWriteClient
+
+        state = self._catalog_state()
+        if not state:
+            return False, "Каталог еще не собран."
+        try:
+            token = read_yandex_token(self.token_path)
+            client = YandexWriteClient(token)
+            ledger = load_ledger(self.queue_dir, str(state.get("account_uid") or ""))
+            res = restore_deleted_playlist(client, state, ledger, self.queue_dir, playlist_id, notify=lambda *_: None)
+            return True, (
+                f"✅ Плейлист «{res['title']}» пересоздан ({res['new_playlist_id']}).\n"
+                f"Добавлено треков: {res['tracks_added']}, пропущено недоступных: {res['skipped_unavailable']}."
+            )
+        except LockBusyError:
+            return False, "⏳ Сейчас уже выполняется другая операция Vault. Дождись завершения."
+        except Exception as exc:
+            return False, f"⚠️ Не удалось пересоздать плейлист: {exc}"
+
+    def _now_in_tz(self):
+        tz, _ = configured_timezone(self.config_path)
+        current = self.clock() if self.clock is not None else datetime.now(tz)
+        return current.astimezone(tz), tz
+
+    def _next_schedule_phrase(self, cfg: dict, last_run: dict) -> str:
+        hour = max(0, min(23, int(cfg.get("schedule_hour", 18))))
+        minute = max(0, min(59, int(cfg.get("schedule_minute", 0))))
+        sched = f"{hour:02d}:{minute:02d}"
+        now_local, tz = self._now_in_tz()
+        today_slot = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        ran_after_today_slot = False
+        if last_run.get("updated_at"):
+            try:
+                last_dt = datetime.fromisoformat(str(last_run["updated_at"])).astimezone(tz)
+                ran_after_today_slot = last_dt >= today_slot
+            except ValueError:
+                ran_after_today_slot = False
+        if now_local >= today_slot or ran_after_today_slot:
+            return f"завтра в <b>{html.escape(sched)}</b>"
+        return f"сегодня в <b>{html.escape(sched)}</b>"
 
     def _format_human_dt(self, iso_value: str | None) -> str:
         if not iso_value:
             return "еще не запускалась"
         try:
-            tz, _ = configured_timezone(self.config_path)
+            now_local, tz = self._now_in_tz()
             dt = datetime.fromisoformat(iso_value).astimezone(tz)
-            today = datetime.now(tz).date()
-            days_diff = (today - dt.date()).days
+            days_diff = (now_local.date() - dt.date()).days
             hhmm = dt.strftime("%H:%M")
             if days_diff == 0:
                 return f"сегодня в {hhmm}"
@@ -481,19 +748,21 @@ class TelegramBotController:
         ]
 
     def _token_needs_login(self) -> bool:
-        has_token = self.token_path.is_file() and bool(_read_json(self.token_path).get("access_token"))
+        has_token = self.token_path.is_file() and bool(read_json(self.token_path).get("access_token"))
         if not has_token:
             return True
         sched = self._sched_status()
         return sched.get("exit_code") == 41
 
     def render_home(self) -> tuple[str, dict]:
+        from .pipeline import list_deleted_playlists
+
         cfg = self._cfg()
         needs_login = self._token_needs_login()
-        sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
         last_run = self._last_run()
         sched_status = self._sched_status()
         stuck = self._stuck_tracks()
+        deleted_pls = list_deleted_playlists(self._catalog_state(), self._ledger()) if self.state_path.is_file() else []
 
         lines = ["<b>Vault</b>", ""]
         if needs_login:
@@ -511,13 +780,16 @@ class TelegramBotController:
 
         if not needs_login and int(sched_status.get("consecutive_failures") or 0) >= 2:
             lines.append(f"⚠️ Последние проверки завершились с ошибкой ({sched_status.get('consecutive_failures')} подряд)")
+        elif last_run.get("pipeline_ok") is False:
+            lines.append("⚠️ Последняя проверка завершилась с ошибкой восстановления")
 
         lines.append("")
+        next_phrase = self._next_schedule_phrase(cfg, last_run)
         if last_run.get("updated_at"):
             checked = self._format_human_dt(last_run.get("updated_at"))
-            lines.append(f"Проверено {html.escape(checked)} · следующая в <b>{html.escape(sched)}</b>")
+            lines.append(f"Проверено {html.escape(checked)} · следующая {next_phrase}")
         else:
-            lines.append(f"Проверка еще не запускалась · расписание в <b>{html.escape(sched)}</b>")
+            lines.append(f"Проверка еще не запускалась · следующая {next_phrase}")
         auto_str = "включено" if cfg.get("auto_restore_real_playlists") else "выключено"
         lines.append(f"Автовосстановление {auto_str}")
 
@@ -525,16 +797,14 @@ class TelegramBotController:
         if needs_login:
             rows.append([("🔑 Войти в Яндекс", "act:yandex_login")])
         if stuck:
-            rows.append([(f"📋 Требуют внимания ({len(stuck)})", "menu:queue"), ("🔄 Проверить сейчас", "act:update")])
-            rows.append([("🔗 Восстановить вручную", "menu:links"), ("📜 История", "menu:history")])
+            rows.append([("🔄 Проверить сейчас", "act:update"), (f"📋 Требуют внимания ({len(stuck)})", "menu:queue")])
+            rows.append([("📂 Ранее пропавшие", "gray:0"), ("📜 История", "menu:history")])
+            rows.append([("⚙️ Настройки", "menu:settings")])
         else:
-            rows.append([("🔄 Проверить сейчас", "act:update"), ("📜 История", "menu:history")])
-            rows.append([("🔗 Восстановить вручную", "menu:links"), ("📂 Ранее пропавшие", "gray:0")])
-        if stuck:
-            rows.append([("📂 Ранее пропавшие", "gray:0"), ("⚙️ Настройки", "menu:settings")])
-            rows.append([("❓ Помощь", "menu:help")])
-        else:
-            rows.append([("⚙️ Настройки", "menu:settings"), ("❓ Помощь", "menu:help")])
+            rows.append([("🔄 Проверить сейчас", "act:update"), ("📂 Ранее пропавшие", "gray:0")])
+            rows.append([("📜 История", "menu:history"), ("⚙️ Настройки", "menu:settings")])
+        if deleted_pls:
+            rows.append([(f"♻️ Восстановить плейлист ({len(deleted_pls)})", "menu:deleted_playlists")])
         return "\n".join(lines), _kb(rows)
 
     def render_queue(self) -> tuple[str, dict]:
@@ -548,10 +818,10 @@ class TelegramBotController:
         for tid, item in stuck[:10]:
             label = _shorten(f"{item.get('artist') or ''} – {item.get('title') or tid}", 32)
             rows.append([(f"⚠️ {label}", f"track:{tid}")])
-        rows.append([("🔁 Повторить все", "act:restore"), ("◀️ Главное меню", "menu:home")])
+        rows.append([("🔁 Повторить поиск", "act:restore"), ("◀️ Главное меню", "menu:home")])
         text = (
             f"<b>📋 Требуют внимания ({len(stuck)})</b>\n"
-            "Выбери трек, чтобы послушать вариант, скинуть ссылку/аудиофайл или пропустить его."
+            "Выбери трек, чтобы послушать найденный вариант, отправить ссылку/аудиофайл или пропустить его."
         )
         return text, _kb(rows)
 
@@ -575,9 +845,13 @@ class TelegramBotController:
         lines.append(f"Статус: <i>{html.escape(str(err))}</i>")
 
         rows: list[list[tuple[str, str]]] = []
+        if item.get("status") in ("ready", "copy_ready"):
+            rows.append([("⬆️ Записать в плейлисты", f"act:apply_one:{tid}")])
         preview = item.get("preview_file")
+        preview_src = item.get("preview_source_file")
         if preview and Path(preview).is_file():
             rows.append([("🎧 Послушать найденный вариант", f"send_preview:{tid}")])
+        if (preview_src and Path(preview_src).is_file()) or (preview and Path(preview).is_file()):
             rows.append([("✅ Загрузить этот вариант", f"approve_preview:{tid}")])
         rows.append([("🔗 Ссылка или аудиофайл", f"linkpick:{tid}"), ("🔁 Повторить поиск", f"act:restore_one:{tid}")])
         rows.append([("🙈 Не восстанавливать", f"ignore:{tid}"), ("◀️ Назад", "menu:queue")])
@@ -611,32 +885,78 @@ class TelegramBotController:
         return "\n".join(lines), _kb([[("◀️ Главное меню", "menu:home")]])
 
     def render_settings(self) -> tuple[str, dict]:
+        from .telegram_notify import NOTIFY_LEVEL_LABELS, effective_notify_level
+
         cfg = self._cfg()
         tz_val = str(cfg.get("timezone") or "").strip()
         tz_short = next((label for code, label in TIMEZONE_CHOICES if code == tz_val), tz_val or "Системный")
         sched = f"{int(cfg.get('schedule_hour', 18)):02d}:{int(cfg.get('schedule_minute', 0)):02d}"
         cookies = str(cfg.get("youtube_cookies_browser") or "").strip() or "выкл"
         retry_days = int(cfg.get("retry_not_found_days", 3))
+        auto_on = bool(cfg.get("auto_restore_real_playlists"))
+        auto_cb = "set:toggle:auto_restore_real_playlists" if auto_on else "menu:auto_preview"
+        level = effective_notify_level(cfg)
+        level_label = NOTIFY_LEVEL_LABELS.get(level, level)
         text = "<b>⚙️ Настройки Vault</b>\nВсе изменения сохраняются сразу."
         kb = _kb([
-            [(f"Автовосстановление: {_on_off(bool(cfg.get('auto_restore_real_playlists')))}", "set:toggle:auto_restore_real_playlists")],
+            [(f"Автовосстановление: {_on_off(auto_on)}", auto_cb)],
             [(f"⏰ Время: {sched}", "menu:time"), (f"🌍 Пояс: {tz_short}", "menu:tz")],
             [(f"🔁 Замена на оригинал: {_on_off(bool(cfg.get('upgrade_ugc_to_yandex_catalog', True)))}", "set:toggle:upgrade_ugc_to_yandex_catalog")],
             [(f"⏳ Повтор поиска: {retry_days} дн.", "set:cycle:retry"), (f"🍪 YouTube: {cookies}", "set:cycle:cookies")],
             [(f"🧹 Очистка MP3: {_on_off(bool(cfg.get('cleanup_after_restore', True)))}", "set:toggle:cleanup_after_restore"),
              (f"📦 yt-dlp: {_on_off(bool(cfg.get('auto_update_ytdlp', True)))}", "set:toggle:auto_update_ytdlp")],
-            [(f"🔔 Уведомления: {_on_off(bool(cfg.get('telegram_enabled', False)))}", "set:toggle:telegram_enabled")],
-            [("🔑 Обновить токен Яндекса", "act:yandex_login")],
+            [(f"🔔 Уведомления: {level_label}", "set:cycle:notify_level")],
+            [("🔑 Обновить токен Яндекса", "act:yandex_login"), ("❓ Помощь", "menu:help")],
             [("◀️ Главное меню", "menu:home")],
         ])
         return text, kb
 
+    def render_auto_preview(self) -> tuple[str, dict]:
+        from .pipeline import build_dry_run_summary
+
+        state = self._catalog_state()
+        if not state:
+            plan_text = "Каталог еще не собран. После включения автовосстановления Vault будет автоматически восстанавливать новые пропавшие треки."
+        else:
+            plan = build_dry_run_summary(state, self.library_dir, self.queue_dir, ledger=self._ledger())
+            plan_text = plan["text"]
+        text = (
+            "<b>🧪 Пробный прогон перед включением автовосстановления</b>\n\n"
+            f"{html.escape(plan_text)}"
+        )
+        return text, _kb([
+            [("✅ Включить автовосстановление", "set:toggle:auto_restore_real_playlists")],
+            [("◀️ Назад в настройки", "menu:settings")],
+        ])
+
     def render_time_picker(self) -> tuple[str, dict]:
         cfg = self._cfg()
         cur = int(cfg.get("schedule_hour", 18))
-        btns = [(f"{'• ' if h == cur else ''}{h:02d}:00", f"set:hour:{h}") for h in TIME_HOURS]
-        rows = [btns[:4], btns[4:], [("◀️ Назад в настройки", "menu:settings")]]
-        return "<b>⏰ Выбери час ежедневной проверки</b>", _kb(rows)
+        rows = [
+            [("‹", "set:hour_delta:-1"), (f"{cur:02d}:00", "noop"), ("›", "set:hour_delta:1")],
+            [("◀️ Назад в настройки", "menu:settings")],
+        ]
+        return "<b>⏰ Время ежедневной проверки</b>\nИспользуй стрелки для выбора часа (±1 ч).", _kb(rows)
+
+    def render_deleted_playlists(self) -> tuple[str, dict]:
+        from .pipeline import list_deleted_playlists
+
+        deleted = list_deleted_playlists(self._catalog_state(), self._ledger())
+        if not deleted:
+            return (
+                "<b>♻️ Удаленных плейлистов нет</b>\nВсе личные плейлисты на месте.",
+                _kb([[("◀️ Главное меню", "menu:home")]]),
+            )
+        rows: list[list[tuple[str, str]]] = []
+        for pl in deleted[:8]:
+            label = _shorten(f"{pl['title']} ({pl['track_count']} тр.)", 36)
+            rows.append([(f"♻️ {label}", f"delpl_confirm:{pl['playlist_id']}")])
+        rows.append([("◀️ Главное меню", "menu:home")])
+        return (
+            "<b>♻️ Восстановление удаленных плейлистов</b>\n"
+            "Выбери плейлист, чтобы пересоздать его из последнего снимка медиатеки.",
+            _kb(rows),
+        )
 
     def render_tz_picker(self) -> tuple[str, dict]:
         cfg = self._cfg()
@@ -653,25 +973,6 @@ class TelegramBotController:
             rows.append(pair)
         rows.append([("◀️ Назад в настройки", "menu:settings")])
         return "<b>🌍 Выбери часовой пояс</b>", _kb(rows)
-
-    def render_links(self) -> tuple[str, dict]:
-        stuck = self._stuck_tracks()
-        rows: list[list[tuple[str, str]]] = []
-        for tid, item in stuck[:8]:
-            label = _shorten(f"{item.get('artist') or ''} – {item.get('title') or tid}", 34)
-            rows.append([(f"🎵 {label}", f"linkpick:{tid}")])
-        rows.append([("◀️ Главное меню", "menu:home")])
-        text = (
-            "<b>🔗 Восстановить трек вручную</b>\n\n"
-            "Если программа сама не нашла редкий трек или отсеяла его из-за низкого качества, "
-            "можешь передать источник вручную двумя способами:\n"
-            "1. Скинуть ссылку с YouTube, SoundCloud или Bandcamp.\n"
-            "2. Просто переслать сюда готовый MP3/FLAC файл из любого канала или со своего телефона.\n\n"
-            "Vault сам подставит оригинальное название, исполнителя и обложку из Яндекса и добавит трек в твои плейлисты.\n\n"
-            "Выбери трек из списка ниже либо отправь сообщение вида <code>153192906 https://...</code> "
-            "(допиши <code>force</code>, чтобы пропустить проверку качества), либо перешли аудиофайл с ID трека в подписи."
-        )
-        return text, _kb(rows)
 
     def render_gray_list(self, page: int = 0) -> tuple[str, dict]:
         from .pipeline import list_existing_unavailable
@@ -709,24 +1010,22 @@ class TelegramBotController:
         text = (
             "<b>❓ Справка</b>\n\n"
             "<b>🔄 Проверить сейчас</b>\n"
-            "Сверяет твою медиатеку в Яндекс Музыке и запускает восстановление новых пропавших треков.\n\n"
-            "<b>🔗 Восстановить вручную</b>\n"
-            "Если редкий трек не нашелся автоматически или отсеялся по качеству, выбери его и отправь ссылку "
-            "(YouTube, SoundCloud, Bandcamp) либо просто перешли сюда готовый MP3/FLAC файл. "
-            "Vault сам соберет теги и обложку из Яндекса и добавит трек в плейлисты.\n\n"
+            "Сверяет медиатеку в Яндекс Музыке и запускает восстановление новых пропавших треков.\n\n"
+            "<b>📋 Требуют внимания</b>\n"
+            "Здесь собраны треки, которые не нашлись автоматически или отсеялись по качеству. "
+            "Открой карточку трека, чтобы прослушать вариант, отправить ссылку (YouTube, SoundCloud, Bandcamp) "
+            "либо переслать готовый MP3/FLAC файл.\n\n"
             "<b>📂 Ранее пропавшие</b>\n"
-            "Список треков, которые пропали еще до установки программы. Любой из них можно восстановить по нажатию.\n\n"
+            "Треки, которые пропали еще до установки Vault. Любой можно восстановить отдельно или все сразу.\n\n"
             "<b>📜 История</b>\n"
-            "Последние восстановления и замены загруженных копий обратно на официальные оригиналы Яндекса.\n\n"
+            "Последние восстановления и замены UGC-копий обратно на официальные оригиналы Яндекса.\n\n"
             "<b>⚙️ Настройки</b>\n"
-            "Автовосстановление, время проверки (сразу синхронизируется с расписанием ОС), часовой пояс, cookies YouTube и обновление токена Яндекса прямо с телефона."
+            "Автовосстановление (с пробным прогоном), время проверки, часовой пояс, уровни уведомлений, cookies YouTube и обновление токена."
         )
         return text, _kb([[("◀️ Главное меню", "menu:home")]])
 
     def _clear_awaiting(self) -> None:
-        st = self._tg_state()
-        if st.pop("awaiting_link_track_id", None) is not None:
-            self._save_tg_state(st)
+        self._update_tg_state(lambda st: st.pop("awaiting_link_track_id", None) and None)
 
     def _start_yandex_login_flow(self) -> None:
         with self._login_lock:
@@ -752,7 +1051,7 @@ class TelegramBotController:
             "Жду подтверждения (до 5 минут)..."
         )
         kb = _kb([[{"text": "🌐 Открыть страницу входа", "url": verify_url}]])
-        self.api.send_message(self.chat_id, msg, kb)
+        progress_mid = self._send_progress(msg, kb)
 
         def _wait_worker():
             try:
@@ -771,14 +1070,14 @@ class TelegramBotController:
                     sched.pop("last_error_alert", None)
                     dump_json(self.sched_status_path, sched)
                 login_name = str(account.get("login") or uid)
-                self.api.send_message(
-                    self.chat_id,
+                self._finish_progress(
+                    progress_mid,
                     f"✅ Вход выполнен ({html.escape(login_name)}). Токен Яндекс Музыки обновлен.",
                     _kb([[("🔄 Проверить сейчас", "act:update"), ("◀️ Главное меню", "menu:home")]]),
                 )
             except Exception as exc:
-                self.api.send_message(
-                    self.chat_id,
+                self._finish_progress(
+                    progress_mid,
                     f"Вход не завершен: {html.escape(str(exc))}",
                     _kb([[("🔑 Повторить вход", "act:yandex_login"), ("◀️ Главное меню", "menu:home")]]),
                 )
@@ -786,7 +1085,520 @@ class TelegramBotController:
                 with self._login_lock:
                     self._login_active = False
 
-        threading.Thread(target=_wait_worker, daemon=True, name="tg-yandex-login").start()
+        if self.wait_background:
+            _wait_worker()
+        else:
+            threading.Thread(target=_wait_worker, daemon=True, name="tg-yandex-login").start()
+
+    def _send_progress(self, text: str, kb: dict | None = None) -> int | None:
+        if hasattr(self.api, "send_message_returning_id"):
+            mid = self.api.send_message_returning_id(self.chat_id, text, kb)
+            if mid is not None:
+                return mid
+        self.api.send_message(self.chat_id, text, kb)
+        return None
+
+    def _finish_progress(self, msg_id: int | None, text: str, kb: dict) -> None:
+        if msg_id is not None:
+            if self.api.edit_message(self.chat_id, int(msg_id), text, kb):
+                return
+        self.api.send_message(self.chat_id, text, kb)
+
+    def _run_long_action(
+        self,
+        op_label: str,
+        progress_text: str,
+        worker_fn,
+        *,
+        cb_id: str = "",
+        msg_id: int | None = None,
+        toast: str = "",
+    ) -> None:
+        """Run a long operation without blocking the poll loop, editing one single progress message."""
+        with self._op_lock:
+            if self._active_op is not None:
+                busy_msg = f"⏳ Сейчас уже выполняется: {self._active_op}. Дождись завершения."
+                if cb_id:
+                    self.api.answer_callback(cb_id, busy_msg)
+                else:
+                    self.api.send_message(self.chat_id, busy_msg)
+                return
+            self._active_op = op_label
+
+        if cb_id:
+            self.api.answer_callback(cb_id, toast or f"Запускаю: {op_label}...")
+
+        target_mid = msg_id
+        if target_mid is not None:
+            if not self.api.edit_message(self.chat_id, int(target_mid), progress_text, None):
+                target_mid = self._send_progress(progress_text, None)
+        else:
+            target_mid = self._send_progress(progress_text, None)
+
+        def _runner():
+            try:
+                final_text, final_kb = worker_fn()
+                self._finish_progress(target_mid, final_text, final_kb)
+            except Exception as exc:
+                logger.exception("Ошибка фоновой операции '%s': %s", op_label, exc)
+                self._finish_progress(
+                    target_mid,
+                    f"⚠️ Ошибка ({html.escape(op_label)}): {html.escape(str(exc))}",
+                    _kb([[("◀️ Главное меню", "menu:home")]]),
+                )
+            finally:
+                with self._op_lock:
+                    self._active_op = None
+
+        if self.wait_background:
+            _runner()
+        else:
+            threading.Thread(target=_runner, daemon=True, name="tg-vault-op").start()
+
+    def _show(self, cb_id: str, msg_id: int | None, text: str, kb: dict, toast: str = "") -> None:
+        if cb_id:
+            self.api.answer_callback(cb_id, toast)
+        if msg_id is not None:
+            if not self.api.edit_message(self.chat_id, int(msg_id), text, kb):
+                self.api.send_message(self.chat_id, text, kb)
+        else:
+            self.api.send_message(self.chat_id, text, kb)
+
+    # --- Callback handlers (dispatch table) ---
+
+    def _cb_noop(self, cb_id, msg_id, data):
+        if cb_id:
+            self.api.answer_callback(cb_id, "")
+
+    def _cb_menu_home(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_home())
+
+    def _cb_menu_queue(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_queue())
+
+    def _cb_menu_history(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_history())
+
+    def _cb_menu_settings(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_settings())
+
+    def _cb_menu_auto_preview(self, cb_id, msg_id, data):
+        self._show(cb_id, msg_id, *self.render_auto_preview())
+
+    def _cb_menu_time(self, cb_id, msg_id, data):
+        self._show(cb_id, msg_id, *self.render_time_picker())
+
+    def _cb_menu_tz(self, cb_id, msg_id, data):
+        self._show(cb_id, msg_id, *self.render_tz_picker())
+
+    def _cb_menu_help(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_help())
+
+    def _cb_menu_deleted_playlists(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_deleted_playlists())
+
+    def _cb_track(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        self._show(cb_id, msg_id, *self.render_track_card(tid))
+
+    def _cb_gray_all_confirm(self, cb_id, msg_id, data):
+        from .pipeline import list_existing_unavailable
+        items = list_existing_unavailable(self._catalog_state(), ledger=self._ledger())
+        if not items:
+            self._show(cb_id, msg_id, "Ранее пропавших треков для восстановления не осталось.", _kb([[("◀️ Главное меню", "menu:home")]]))
+            return
+        text = (
+            f"<b>Восстановить все ранее пропавшие треки ({len(items)})?</b>\n\n"
+            "Программа проверит каждый трек, найдет лучший вариант, соберет теги с обложкой и добавит в реальные плейлисты. "
+            "Это займет пару минут, результат появится в этом сообщении."
+        )
+        self._show(cb_id, msg_id, text, _kb([
+            [("✅ Да, добавить в плейлисты", "act:restore_gray_all")],
+            [("◀️ Отмена", "gray:0")],
+        ]))
+
+    def _cb_restore_gray_all(self, cb_id, msg_id, data):
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Восстановление уже выполняется в текущем запуске.")
+            return
+        from .pipeline import list_existing_unavailable
+        count = len(list_existing_unavailable(self._catalog_state(), ledger=self._ledger()))
+
+        def _work():
+            _, summary = self._call_restore_runner(None, include_existing=True, apply_writes=True, force_retry=True)
+            stuck = self._stuck_tracks()
+            kb_rows: list[list[tuple[str, str]]] = []
+            if stuck:
+                kb_rows.append([(f"📋 Требуют внимания ({len(stuck)})", "menu:queue")])
+            kb_rows.append([("📜 История", "menu:history"), ("◀️ Главное меню", "menu:home")])
+            return html.escape(summary), _kb(kb_rows)
+
+        self._run_long_action(
+            "массовое восстановление",
+            f"⏳ Восстанавливаю ранее пропавшие треки ({count})…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast="Запускаю массовое восстановление...",
+        )
+
+    def _cb_gray_page(self, cb_id, msg_id, data):
+        raw = data.split(":", 1)[1]
+        page = int(raw) if raw.isdigit() else 0
+        self._show(cb_id, msg_id, *self.render_gray_list(page))
+
+    def _cb_gray_pick(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        track = (self._catalog_state().get("tracks") or {}).get(tid) or {}
+        meta = track.get("metadata") or {}
+        label = f"{', '.join(meta.get('artists') or [])} – {meta.get('title') or tid}".strip(" –")
+        text = f"<b>Восстановить трек?</b>\n{html.escape(label)}\nID: <code>{html.escape(tid)}</code>"
+        kb = _kb([
+            [("▶️ Восстановить в плейлисты", f"act:apply_one:{tid}")],
+            [("🔗 Ссылка или аудиофайл", f"linkpick:{tid}")],
+            [("🙈 Скрыть из списка", f"ignore:{tid}"), ("◀️ К списку", "gray:0")],
+        ])
+        self._show(cb_id, msg_id, text, kb)
+
+    def _cb_link_pick(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        self._update_tg_state(lambda st: st.__setitem__("awaiting_link_track_id", tid))
+        text = (
+            f"Отправь ссылку (YouTube, SoundCloud, Bandcamp) или перешли аудиофайл (MP3/FLAC) "
+            f"для трека ID <code>{html.escape(tid)}</code>.\n"
+            "Если нужно пропустить проверку качества ссылки, допиши <code>force</code> после адреса."
+        )
+        self._show(cb_id, msg_id, text, _kb([[("❌ Отмена", "menu:home")]]), "Жду ссылку или аудиофайл")
+
+    def _cb_ignore(self, cb_id, msg_id, data):
+        from .pipeline import mutate_ledger_track
+
+        tid = base_id(data.split(":", 1)[1])
+        cat_state = self._catalog_state()
+        account_uid = str(self._ledger().get("account_uid") or cat_state.get("account_uid") or "")
+        cat_meta = ((cat_state.get("tracks") or {}).get(tid) or {}).get("metadata") or {}
+
+        def _mutate(tracks: dict, track_id: str) -> None:
+            entry = tracks.get(track_id)
+            if entry is None:
+                entry = {
+                    "source_track_id": track_id,
+                    "title": cat_meta.get("title") or track_id,
+                    "artist": ", ".join(cat_meta.get("artists") or []),
+                }
+                tracks[track_id] = entry
+            entry["status"] = "ignored"
+            entry["ignored_at"] = now()
+            for field in ("preview_file", "preview_source_file"):
+                fpath = entry.get(field)
+                if fpath:
+                    Path(fpath).unlink(missing_ok=True)
+                    entry[field] = ""
+
+        mutate_ledger_track(self.queue_dir, account_uid, tid, _mutate)
+        self._show(
+            cb_id,
+            msg_id,
+            f"Трек ID <code>{html.escape(tid)}</code> скрыт и больше не будет предлагаться.",
+            _kb([[("↩️ Вернуть", f"unignore:{tid}"), ("◀️ Главное меню", "menu:home")]]),
+            "Трек скрыт",
+        )
+
+    def _cb_unignore(self, cb_id, msg_id, data):
+        from .pipeline import mutate_ledger_track
+
+        tid = base_id(data.split(":", 1)[1])
+        account_uid = str(self._ledger().get("account_uid") or self._catalog_state().get("account_uid") or "")
+
+        def _mutate(tracks: dict, track_id: str) -> None:
+            entry = tracks.get(track_id)
+            if entry is not None and entry.get("status") == "ignored":
+                entry["status"] = "pending"
+                entry["unignored_at"] = now()
+                entry.pop("ignored_at", None)
+                entry.pop("next_retry_at", None)
+
+        mutate_ledger_track(self.queue_dir, account_uid, tid, _mutate)
+        self._show(cb_id, msg_id, *self.render_track_card(tid), toast="Возвращен в очередь")
+
+    def _cb_send_preview(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        item = (self._ledger().get("tracks") or {}).get(tid) or {}
+        preview = item.get("preview_file")
+        if preview and Path(preview).is_file():
+            if cb_id:
+                self.api.answer_callback(cb_id, "Отправляю аудио...")
+            q = item.get("audio_quality") or {}
+            score = q.get("quality_score")
+            name = f"{item.get('artist') or ''} – {item.get('title') or tid}".strip(" –")
+            caption = f"<b>Предпрослушка:</b> {html.escape(name)}" + (f"\nОценка качества: {score}/100" if score is not None else "")
+            kb = _kb([
+                [("✅ Загрузить этот вариант", f"approve_preview:{tid}")],
+                [("🔗 Своя ссылка или файл", f"linkpick:{tid}"), ("🙈 Не восстанавливать", f"ignore:{tid}")],
+            ])
+            self.api.send_audio(
+                self.chat_id,
+                Path(preview),
+                caption=caption,
+                title=str(item.get("title") or tid),
+                performer=str(item.get("artist") or ""),
+                reply_markup=kb,
+            )
+        else:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Файл предпрослушки не найден")
+
+    def _cb_approve_preview(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 1)[1])
+        item = (self._ledger().get("tracks") or {}).get(tid) or {}
+        # Prefer original un-reencoded rejected source file over 192k Telegram preview MP3!
+        orig_src = item.get("preview_source_file")
+        preview = item.get("preview_file")
+        chosen = orig_src if (orig_src and Path(orig_src).is_file()) else preview
+        if not chosen or not Path(chosen).is_file():
+            if cb_id:
+                self.api.answer_callback(cb_id, "Файл варианта уже удален")
+            return
+        save_manual_file(tid, Path(chosen), skip_quality_check=True, library_dir=self.library_dir)
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Вариант одобрен, загрузится в текущем запуске")
+            return
+
+        def _work():
+            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True)
+            return html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]])
+
+        self._run_long_action(
+            f"загрузка трека {tid}",
+            f"⏳ Загружаю выбранный вариант для трека ID <code>{html.escape(tid)}</code>…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast="Загружаю выбранный вариант...",
+        )
+
+    def _cb_yandex_login(self, cb_id, msg_id, data):
+        if cb_id:
+            self.api.answer_callback(cb_id, "Запрашиваю код входа...")
+        self._start_yandex_login_flow()
+
+    def _cb_set_toggle(self, cb_id, msg_id, data):
+        key = data.split(":", 2)[2]
+        allowed = {
+            "auto_restore_real_playlists",
+            "upgrade_ugc_to_yandex_catalog",
+            "cleanup_after_restore",
+            "auto_update_ytdlp",
+            "telegram_enabled",
+        }
+        if key not in allowed:
+            self._cb_stale(cb_id, msg_id, data)
+            return
+        cur = bool(self._cfg().get(key, False))
+        patch = {key: not cur}
+        if key == "telegram_enabled":
+            patch["telegram_notify_level"] = "all" if not cur else "off"
+        self._save_cfg(patch)
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"Сохранено: {_on_off(not cur)}")
+
+    def _cb_cycle_retry(self, cb_id, msg_id, data):
+        cur = int(self._cfg().get("retry_not_found_days", 3))
+        nxt = RETRY_CYCLE[(RETRY_CYCLE.index(cur) + 1) % len(RETRY_CYCLE)] if cur in RETRY_CYCLE else 3
+        self._save_cfg({"retry_not_found_days": nxt})
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"Пауза повтора: {nxt} дн.")
+
+    def _cb_cycle_cookies(self, cb_id, msg_id, data):
+        cur = str(self._cfg().get("youtube_cookies_browser") or "").strip().lower()
+        nxt = COOKIES_CYCLE[(COOKIES_CYCLE.index(cur) + 1) % len(COOKIES_CYCLE)] if cur in COOKIES_CYCLE else ""
+        self._save_cfg({"youtube_cookies_browser": nxt})
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"YouTube cookies: {nxt or 'выкл'}")
+
+    def _cb_cycle_notify_level(self, cb_id, msg_id, data):
+        from .telegram_notify import NOTIFY_LEVEL_LABELS, NOTIFY_LEVELS, effective_notify_level
+
+        cur = effective_notify_level(self._cfg())
+        nxt = NOTIFY_LEVELS[(NOTIFY_LEVELS.index(cur) + 1) % len(NOTIFY_LEVELS)] if cur in NOTIFY_LEVELS else "all"
+        self._save_cfg({
+            "telegram_notify_level": nxt,
+            "telegram_enabled": nxt != "off",
+        })
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"Уведомления: {NOTIFY_LEVEL_LABELS[nxt]}")
+
+    def _sync_scheduler_note(self) -> str:
+        try:
+            synced = bool(self.scheduler_sync_fn())
+        except Exception as exc:
+            logger.warning("Ошибка синхронизации расписания ОС: %s", exc)
+            synced = False
+        return " (расписание ОС обновлено)" if synced else ""
+
+    def _cb_set_hour_delta(self, cb_id, msg_id, data):
+        raw_delta = data.split(":", 2)[2]
+        try:
+            delta = int(raw_delta)
+        except ValueError:
+            self._cb_stale(cb_id, msg_id, data)
+            return
+        cur = int(self._cfg().get("schedule_hour", 18))
+        h = (cur + delta) % 24
+        self._save_cfg({"schedule_hour": h, "schedule_minute": 0})
+        note = self._sync_scheduler_note()
+        self._show(cb_id, msg_id, *self.render_time_picker(), toast=f"Время проверки: {h:02d}:00{note}")
+
+    def _cb_set_hour(self, cb_id, msg_id, data):
+        raw_h = data.split(":", 2)[2]
+        if not raw_h.isdigit():
+            self._cb_stale(cb_id, msg_id, data)
+            return
+        h = max(0, min(23, int(raw_h)))
+        self._save_cfg({"schedule_hour": h, "schedule_minute": 0})
+        note = self._sync_scheduler_note()
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"Время проверки: {h:02d}:00{note}")
+
+    def _cb_set_tz(self, cb_id, msg_id, data):
+        raw_idx = data.split(":", 2)[2]
+        if not (raw_idx.isdigit() and 0 <= int(raw_idx) < len(TIMEZONE_CHOICES)):
+            self._cb_stale(cb_id, msg_id, data)
+            return
+        code, label = TIMEZONE_CHOICES[int(raw_idx)]
+        self._save_cfg({"timezone": code})
+        note = self._sync_scheduler_note()
+        self._show(cb_id, msg_id, *self.render_settings(), toast=f"Пояс: {label}{note}")
+
+    def _cb_update(self, cb_id, msg_id, data):
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Проверка уже выполняется прямо сейчас.")
+            return
+
+        def _work():
+            _, summary = self.update_runner()
+            body, kb = self.render_home()
+            return f"{html.escape(summary)}\n\n{body}", kb
+
+        self._run_long_action(
+            "проверка медиатеки",
+            "⏳ Проверяю медиатеку и пропавшие треки…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast="Запускаю проверку...",
+        )
+
+    def _cb_restore_queue(self, cb_id, msg_id, data):
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Восстановление уже идет в текущем запуске.")
+            return
+
+        def _work():
+            # Respect auto_restore_real_playlists (read-only if OFF) and retry cooldowns!
+            _, summary = self._call_restore_runner(None, apply_writes=None, force_retry=False)
+            return html.escape(summary), _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]])
+
+        self._run_long_action(
+            "повтор поиска очереди",
+            "⏳ Повторяю поиск для очереди…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast="Повторяю поиск...",
+        )
+
+    def _cb_restore_one(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 2)[2])
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Конвейер уже запущен, трек проверится сейчас.")
+            return
+
+        def _work():
+            _, summary = self._call_restore_runner(tid, apply_writes=None, force_retry=True)
+            item = (self._ledger().get("tracks") or {}).get(tid) or {}
+            rows: list[list[tuple[str, str]]] = []
+            if item.get("status") in ("ready", "copy_ready") and not self._cfg().get("auto_restore_real_playlists"):
+                rows.append([("⬆️ Записать в плейлисты", f"act:apply_one:{tid}")])
+            rows.append([("◀️ Главное меню", "menu:home")])
+            return html.escape(summary), _kb(rows)
+
+        self._run_long_action(
+            f"поиск трека {tid}",
+            f"⏳ Ищу и проверяю трек ID <code>{html.escape(tid)}</code>…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast=f"Ищу трек {tid}...",
+        )
+
+    def _cb_apply_one(self, cb_id, msg_id, data):
+        tid = base_id(data.split(":", 2)[2])
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Конвейер уже выполняется.")
+            return
+
+        def _work():
+            _, summary = self._call_restore_runner(tid, apply_writes=True, force_retry=True)
+            return html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]])
+
+        self._run_long_action(
+            f"восстановление трека {tid}",
+            f"⏳ Восстанавливаю трек ID <code>{html.escape(tid)}</code> в плейлисты…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast=f"Восстанавливаю {tid}...",
+        )
+
+    def _cb_deleted_playlist_confirm(self, cb_id, msg_id, data):
+        from .pipeline import list_deleted_playlists
+
+        cid = data.split(":", 1)[1]
+        deleted = list_deleted_playlists(self._catalog_state(), self._ledger())
+        pl = next((p for p in deleted if p["playlist_id"] == cid), None)
+        if not pl:
+            self._cb_stale(cb_id, msg_id, data)
+            return
+        text = (
+            f"<b>♻️ Пересоздать плейлист «{html.escape(pl['title'])}»?</b>\n\n"
+            f"Будет создан новый плейлист в аккаунте с составом из последнего снимка ({pl['track_count']} тр., в исходном порядке)."
+        )
+        self._show(cb_id, msg_id, text, _kb([
+            [("✅ Пересоздать плейлист", f"act:restore_playlist:{cid}")],
+            [("◀️ Отмена", "menu:deleted_playlists")],
+        ]))
+
+    def _cb_restore_playlist(self, cb_id, msg_id, data):
+        cid = data.split(":", 2)[2]
+        if self.inside_monitor:
+            if cb_id:
+                self.api.answer_callback(cb_id, "Сейчас выполняется проверка, повтори позже.")
+            return
+
+        def _work():
+            _, summary = self.playlist_restorer(cid)
+            return html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]])
+
+        self._run_long_action(
+            f"восстановление плейлиста {cid}",
+            "⏳ Пересоздаю плейлист из последнего снимка…",
+            _work,
+            cb_id=cb_id,
+            msg_id=msg_id,
+            toast="Пересоздаю плейлист...",
+        )
+
+    def _cb_stale(self, cb_id, msg_id, data):
+        self._clear_awaiting()
+        self._show(cb_id, msg_id, *self.render_home(), toast="Кнопка устарела, открываю меню")
 
     def handle_callback(self, cb: dict) -> None:
         msg = cb.get("message") or {}
@@ -797,279 +1609,15 @@ class TelegramBotController:
         msg_id = msg.get("message_id")
         data = str(cb.get("data") or "")
 
-        def show(text: str, kb: dict, toast: str = "") -> None:
-            if cb_id:
-                self.api.answer_callback(cb_id, toast)
-            if msg_id is not None:
-                if not self.api.edit_message(self.chat_id, int(msg_id), text, kb):
-                    self.api.send_message(self.chat_id, text, kb)
-            else:
-                self.api.send_message(self.chat_id, text, kb)
-
-        if data == "menu:home":
-            self._clear_awaiting()
-            show(*self.render_home())
-        elif data == "menu:queue" or data == "menu:status":
-            self._clear_awaiting()
-            show(*self.render_queue())
-        elif data == "menu:history":
-            self._clear_awaiting()
-            show(*self.render_history())
-        elif data == "menu:settings":
-            self._clear_awaiting()
-            show(*self.render_settings())
-        elif data == "menu:time":
-            show(*self.render_time_picker())
-        elif data == "menu:tz":
-            show(*self.render_tz_picker())
-        elif data == "menu:links":
-            self._clear_awaiting()
-            show(*self.render_links())
-        elif data == "menu:help":
-            self._clear_awaiting()
-            show(*self.render_help())
-        elif data.startswith("track:"):
-            tid = base_id(data.split(":", 1)[1])
-            show(*self.render_track_card(tid))
-        elif data == "gray_all_confirm":
-            from .pipeline import list_existing_unavailable
-            items = list_existing_unavailable(self._catalog_state(), ledger=self._ledger())
-            if not items:
-                show("Ранее пропавших треков для восстановления не осталось.", _kb([[("◀️ Главное меню", "menu:home")]]))
-            else:
-                text = (
-                    f"<b>Восстановить все ранее пропавшие треки ({len(items)})?</b>\n\n"
-                    "Программа проверит каждый трек, найдет лучший вариант, соберет теги с обложкой и добавит в плейлисты. "
-                    "Это займет пару минут, итог пришлю отдельным сообщением."
-                )
-                show(text, _kb([
-                    [("✅ Да, запустить", "act:restore_gray_all")],
-                    [("◀️ Отмена", "gray:0")],
-                ]))
-        elif data == "act:restore_gray_all":
-            with self._bulk_lock:
-                if self._bulk_active:
-                    if cb_id:
-                        self.api.answer_callback(cb_id, "Восстановление уже идет")
-                    return
-                self._bulk_active = True
-            from .pipeline import list_existing_unavailable
-            count = len(list_existing_unavailable(self._catalog_state(), ledger=self._ledger()))
-            if cb_id:
-                self.api.answer_callback(cb_id, "Запускаю массовое восстановление...")
-            show(
-                f"▶️ Запустил восстановление всех ранее пропавших треков ({count}).\n"
-                "Можешь закрыть чат, итог пришлю по завершении.",
-                _kb([[("◀️ Главное меню", "menu:home")]]),
-            )
-
-            def _bulk_worker():
-                try:
-                    try:
-                        _, summary = self.restore_runner(None, include_existing=True)
-                    except TypeError:
-                        _, summary = self.restore_runner(None)
-                    stuck = self._stuck_tracks()
-                    kb_rows: list[list[tuple[str, str]]] = []
-                    if stuck:
-                        kb_rows.append([(f"📋 Требуют внимания ({len(stuck)})", "menu:queue")])
-                    kb_rows.append([("📜 История", "menu:history"), ("◀️ Главное меню", "menu:home")])
-                    self.api.send_message(self.chat_id, html.escape(summary), _kb(kb_rows))
-                except Exception as exc:
-                    self.api.send_message(
-                        self.chat_id,
-                        f"Ошибка массового восстановления: {html.escape(str(exc))}",
-                        _kb([[("◀️ Главное меню", "menu:home")]]),
-                    )
-                finally:
-                    with self._bulk_lock:
-                        self._bulk_active = False
-
-            threading.Thread(target=_bulk_worker, daemon=True, name="tg-restore-all-gray").start()
-        elif data.startswith("gray:"):
-            page = int(data.split(":", 1)[1]) if data.split(":", 1)[1].isdigit() else 0
-            show(*self.render_gray_list(page))
-        elif data.startswith("graypick:"):
-            tid = base_id(data.split(":", 1)[1])
-            track = (self._catalog_state().get("tracks") or {}).get(tid) or {}
-            meta = track.get("metadata") or {}
-            label = f"{', '.join(meta.get('artists') or [])} – {meta.get('title') or tid}".strip(" –")
-            text = f"<b>Восстановить трек?</b>\n{html.escape(label)}\nID: <code>{html.escape(tid)}</code>"
-            kb = _kb([
-                [("▶️ Восстановить сейчас", f"act:restore_one:{tid}")],
-                [("🔗 Ссылка или аудиофайл", f"linkpick:{tid}")],
-                [("🙈 Скрыть из списка", f"ignore:{tid}"), ("◀️ К списку", "gray:0")],
-            ])
-            show(text, kb)
-        elif data.startswith("linkpick:"):
-            tid = base_id(data.split(":", 1)[1])
-            st = self._tg_state()
-            st["awaiting_link_track_id"] = tid
-            self._save_tg_state(st)
-            text = (
-                f"Отправь ссылку (YouTube, SoundCloud, Bandcamp) или перешли аудиофайл (MP3/FLAC) "
-                f"для трека ID <code>{html.escape(tid)}</code>.\n"
-                "Если нужно пропустить проверку качества ссылки, допиши <code>force</code> после адреса."
-            )
-            show(text, _kb([[("❌ Отмена", "menu:home")]]), "Жду ссылку или аудиофайл")
-        elif data.startswith("ignore:"):
-            tid = base_id(data.split(":", 1)[1])
-            ledger = self._ledger()
-            if not ledger.get("account_uid"):
-                ledger["account_uid"] = str(self._catalog_state().get("account_uid") or "")
-                ledger.setdefault("schema", 1)
-                ledger.setdefault("test_runs", {})
-            tracks = ledger.setdefault("tracks", {})
-            entry = tracks.get(tid)
-            if entry is None:
-                cat_meta = ((self._catalog_state().get("tracks") or {}).get(tid) or {}).get("metadata") or {}
-                entry = {
-                    "source_track_id": tid,
-                    "title": cat_meta.get("title") or tid,
-                    "artist": ", ".join(cat_meta.get("artists") or []),
-                }
-                tracks[tid] = entry
-            entry["status"] = "ignored"
-            entry["ignored_at"] = now()
-            preview = entry.get("preview_file")
-            if preview:
-                Path(preview).unlink(missing_ok=True)
-                entry["preview_file"] = ""
-            self._save_ledger(ledger)
-            show(
-                f"Трек ID <code>{html.escape(tid)}</code> скрыт и больше не будет предлагаться.",
-                _kb([[("↩️ Вернуть", f"unignore:{tid}"), ("◀️ Главное меню", "menu:home")]]),
-                "Трек скрыт",
-            )
-        elif data.startswith("unignore:"):
-            tid = base_id(data.split(":", 1)[1])
-            ledger = self._ledger()
-            entry = (ledger.get("tracks") or {}).get(tid)
-            if entry is not None and entry.get("status") == "ignored":
-                entry["status"] = "pending"
-                entry.pop("ignored_at", None)
-                entry.pop("next_retry_at", None)
-                self._save_ledger(ledger)
-            show(*self.render_track_card(tid), toast="Возвращен в очередь")
-        elif data.startswith("send_preview:"):
-            tid = base_id(data.split(":", 1)[1])
-            item = (self._ledger().get("tracks") or {}).get(tid) or {}
-            preview = item.get("preview_file")
-            if preview and Path(preview).is_file():
-                if cb_id:
-                    self.api.answer_callback(cb_id, "Отправляю аудио...")
-                q = item.get("audio_quality") or {}
-                score = q.get("quality_score")
-                name = f"{item.get('artist') or ''} – {item.get('title') or tid}".strip(" –")
-                caption = f"<b>Предпрослушка:</b> {html.escape(name)}" + (f"\nОценка качества: {score}/100" if score is not None else "")
-                kb = _kb([
-                    [("✅ Загрузить этот вариант", f"approve_preview:{tid}")],
-                    [("🔗 Своя ссылка или файл", f"linkpick:{tid}"), ("🙈 Не восстанавливать", f"ignore:{tid}")],
-                ])
-                self.api.send_audio(
-                    self.chat_id,
-                    Path(preview),
-                    caption=caption,
-                    title=str(item.get("title") or tid),
-                    performer=str(item.get("artist") or ""),
-                    reply_markup=kb,
-                )
-            else:
-                if cb_id:
-                    self.api.answer_callback(cb_id, "Файл предпрослушки не найден")
-        elif data.startswith("approve_preview:"):
-            tid = base_id(data.split(":", 1)[1])
-            item = (self._ledger().get("tracks") or {}).get(tid) or {}
-            preview = item.get("preview_file")
-            if not preview or not Path(preview).is_file():
-                if cb_id:
-                    self.api.answer_callback(cb_id, "Файл предпрослушки уже удален")
+        handler = self._exact_handlers.get(data)
+        if handler is not None:
+            handler(cb_id, msg_id, data)
+            return
+        for prefix, fn in self._prefix_handlers:
+            if data.startswith(prefix):
+                fn(cb_id, msg_id, data)
                 return
-            if cb_id:
-                self.api.answer_callback(cb_id, "Загружаю выбранный вариант...")
-            save_manual_file(tid, Path(preview), skip_quality_check=True, library_dir=self.library_dir)
-            self.api.send_message(self.chat_id, f"▶️ Загружаю выбранный вариант для трека ID <code>{html.escape(tid)}</code>...")
-            _, summary = self.restore_runner(tid)
-            self.api.send_message(self.chat_id, html.escape(summary), _kb([[("◀️ Главное меню", "menu:home")]]))
-        elif data == "act:yandex_login":
-            if cb_id:
-                self.api.answer_callback(cb_id, "Запрашиваю код входа...")
-            self._start_yandex_login_flow()
-        elif data.startswith("set:toggle:"):
-            key = data.split(":", 2)[2]
-            allowed = {
-                "auto_restore_real_playlists",
-                "upgrade_ugc_to_yandex_catalog",
-                "cleanup_after_restore",
-                "auto_update_ytdlp",
-                "telegram_enabled",
-            }
-            if key in allowed:
-                cur = bool(self._cfg().get(key, False))
-                self._save_cfg({key: not cur})
-                show(*self.render_settings(), toast=f"Сохранено: {_on_off(not cur)}")
-        elif data == "set:cycle:retry":
-            cur = int(self._cfg().get("retry_not_found_days", 3))
-            nxt = RETRY_CYCLE[(RETRY_CYCLE.index(cur) + 1) % len(RETRY_CYCLE)] if cur in RETRY_CYCLE else 3
-            self._save_cfg({"retry_not_found_days": nxt})
-            show(*self.render_settings(), toast=f"Пауза повтора: {nxt} дн.")
-        elif data == "set:cycle:cookies":
-            cur = str(self._cfg().get("youtube_cookies_browser") or "").strip().lower()
-            nxt = COOKIES_CYCLE[(COOKIES_CYCLE.index(cur) + 1) % len(COOKIES_CYCLE)] if cur in COOKIES_CYCLE else ""
-            self._save_cfg({"youtube_cookies_browser": nxt})
-            show(*self.render_settings(), toast=f"YouTube cookies: {nxt or 'выкл'}")
-        elif data.startswith("set:hour:"):
-            raw_h = data.split(":", 2)[2]
-            if raw_h.isdigit():
-                h = max(0, min(23, int(raw_h)))
-                self._save_cfg({"schedule_hour": h, "schedule_minute": 0})
-                synced = False
-                try:
-                    synced = bool(self.scheduler_sync_fn())
-                except Exception:
-                    synced = False
-                note = " (расписание ОС обновлено)" if synced else ""
-                show(*self.render_settings(), toast=f"Время проверки: {h:02d}:00{note}")
-        elif data.startswith("set:tz:"):
-            raw_idx = data.split(":", 2)[2]
-            if raw_idx.isdigit() and 0 <= int(raw_idx) < len(TIMEZONE_CHOICES):
-                code, label = TIMEZONE_CHOICES[int(raw_idx)]
-                self._save_cfg({"timezone": code})
-                synced = False
-                try:
-                    synced = bool(self.scheduler_sync_fn())
-                except Exception:
-                    synced = False
-                note = " (расписание ОС обновлено)" if synced else ""
-                show(*self.render_settings(), toast=f"Пояс: {label}{note}")
-        elif data == "act:update":
-            if cb_id:
-                self.api.answer_callback(cb_id, "Запускаю проверку...")
-            self.api.send_message(self.chat_id, "🔄 Проверяю медиатеку и пропавшие треки...")
-            _, summary = self.update_runner()
-            body, kb = self.render_home()
-            self.api.send_message(self.chat_id, f"{html.escape(summary)}\n\n{body}", kb)
-        elif data == "act:restore":
-            if cb_id:
-                self.api.answer_callback(cb_id, "Повторяю очередь...")
-            self.api.send_message(self.chat_id, "🔁 Запускаю восстановление очереди...")
-            _, summary = self.restore_runner(None)
-            self.api.send_message(
-                self.chat_id,
-                html.escape(summary),
-                _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]]),
-            )
-        elif data.startswith("act:restore_one:"):
-            tid = base_id(data.split(":", 2)[2])
-            if cb_id:
-                self.api.answer_callback(cb_id, f"Восстанавливаю {tid}...")
-            self.api.send_message(self.chat_id, f"▶️ Восстанавливаю трек ID <code>{html.escape(tid)}</code>...")
-            _, summary = self.restore_runner(tid)
-            self.api.send_message(
-                self.chat_id,
-                html.escape(summary),
-                _kb([[("◀️ Главное меню", "menu:home")]]),
-            )
+        self._cb_stale(cb_id, msg_id, data)
 
     def _extract_audio_attachment(self, message: dict) -> tuple[str, str] | None:
         audio = message.get("audio")
@@ -1091,6 +1639,9 @@ class TelegramBotController:
         if chat_id != self.chat_id:
             return
 
+        known_ids = self._known_track_ids()
+        known_filter = known_ids if known_ids else None
+
         # 1. Forwarded / uploaded audio file (MP3, FLAC, M4A, etc.)
         attachment = self._extract_audio_attachment(message)
         if attachment:
@@ -1100,13 +1651,25 @@ class TelegramBotController:
             caption = str(message.get("caption") or "")
             reply_msg = message.get("reply_to_message") or {}
             reply_text = str(reply_msg.get("text") or reply_msg.get("caption") or "")
-            tid = _extract_track_id_from_text(caption, default_track_id=awaiting_tid, reply_text=reply_text)
+            tid = _extract_track_id_from_text(
+                caption,
+                default_track_id=awaiting_tid,
+                reply_text=reply_text,
+                known_ids=known_filter,
+            )
             if not tid:
                 self.api.send_message(
                     self.chat_id,
                     "Не понятно, к какому треку привязать этот аудиофайл. "
-                    "Сначала выбери трек в «Восстановить вручную», либо перешли файл с ID трека в подписи.",
-                    _kb([[("🔗 Восстановить вручную", "menu:links"), ("◀️ Главное меню", "menu:home")]]),
+                    "Сначала выбери трек в «Требуют внимания» → «Ссылка или аудиофайл», либо укажи существующий ID трека в подписи (например, <code>ID 12345</code>).",
+                    _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]]),
+                )
+                return
+            if known_filter is not None and tid not in known_filter:
+                self.api.send_message(
+                    self.chat_id,
+                    f"Трек ID <code>{html.escape(tid)}</code> не найден в каталоге или журнале восстановления.",
+                    _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]]),
                 )
                 return
             safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", tid)
@@ -1125,7 +1688,7 @@ class TelegramBotController:
                 f"✅ Аудиофайл принят для трека ID <code>{html.escape(tid)}</code>.\n"
                 "Нажми кнопку ниже, чтобы сразу собрать теги/обложку и загрузить его в плейлисты.",
                 _kb([
-                    [("▶️ Загрузить в плейлисты сейчас", f"act:restore_one:{tid}")],
+                    [("▶️ Загрузить в плейлисты сейчас", f"act:apply_one:{tid}")],
                     [("◀️ Главное меню", "menu:home")],
                 ]),
             )
@@ -1167,19 +1730,37 @@ class TelegramBotController:
             return
         if cmd == "/update":
             self._clear_awaiting()
-            self.api.send_message(self.chat_id, "🔄 Проверяю медиатеку и пропавшие треки...")
-            _, summary = self.update_runner()
-            body, kb = self.render_home()
-            self.api.send_message(self.chat_id, f"{html.escape(summary)}\n\n{body}", kb)
+            if self.inside_monitor:
+                self.api.send_message(self.chat_id, "⏳ Проверка медиатеки уже выполняется прямо сейчас.")
+                return
+
+            def _work():
+                _, summary = self.update_runner()
+                body, kb = self.render_home()
+                return f"{html.escape(summary)}\n\n{body}", kb
+
+            self._run_long_action("проверка медиатеки", "⏳ Проверяю медиатеку и пропавшие треки…", _work)
             return
 
         st = self._tg_state()
         awaiting_tid = str(st.get("awaiting_link_track_id") or "")
         reply_msg = message.get("reply_to_message") or {}
         reply_text = str(reply_msg.get("text") or reply_msg.get("caption") or "")
-        parsed = _parse_manual_link_text(text, default_track_id=awaiting_tid, reply_text=reply_text)
+        parsed = _parse_manual_link_text(
+            text,
+            default_track_id=awaiting_tid,
+            reply_text=reply_text,
+            known_ids=known_filter,
+        )
         if parsed:
             tid, url, skip_q = parsed
+            if known_filter is not None and tid not in known_filter:
+                self.api.send_message(
+                    self.chat_id,
+                    f"Трек ID <code>{html.escape(tid)}</code> не найден в каталоге или журнале восстановления.",
+                    _kb([[("📋 Требуют внимания", "menu:queue"), ("◀️ Главное меню", "menu:home")]]),
+                )
+                return
             save_manual_source(tid, url, skip_quality_check=skip_q, library_dir=self.library_dir)
             self._clear_awaiting()
             note = " (без проверки качества)" if skip_q else ""
@@ -1187,7 +1768,7 @@ class TelegramBotController:
                 self.chat_id,
                 f"✅ Ссылка сохранена для трека ID <code>{html.escape(tid)}</code>{note}.",
                 _kb([
-                    [("▶️ Восстановить трек сейчас", f"act:restore_one:{tid}")],
+                    [("▶️ Загрузить в плейлисты сейчас", f"act:apply_one:{tid}")],
                     [("◀️ Главное меню", "menu:home")],
                 ]),
             )
@@ -1212,9 +1793,7 @@ class TelegramBotController:
             if uid <= last_id:
                 continue
             last_id = uid
-            st = self._tg_state()
-            st["last_update_id"] = last_id
-            self._save_tg_state(st)
+            self._update_tg_state(lambda cur, _uid=last_id: cur.__setitem__("last_update_id", max(int(cur.get("last_update_id") or 0), _uid)))
             if "callback_query" in upd:
                 self.handle_callback(upd["callback_query"])
                 handled += 1
@@ -1233,6 +1812,7 @@ def poll_once(
     state_path: Path = STATE_FILE,
     queue_dir: Path = RESTORE_QUEUE_DIR,
     library_dir: Path = MANUAL_FILES_DIR,
+    inside_monitor: bool = False,
 ) -> int:
     """Process any pending Telegram bot button taps or manual-link/audio messages without staying resident."""
     from .pipeline import load_restore_config
@@ -1247,7 +1827,7 @@ def poll_once(
     try:
         with file_lock(lock_path):
             api = TelegramApi(creds[0])
-            st = _read_json(tg_state_path)
+            st = read_json(tg_state_path)
             offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
             updates = api.get_updates(offset=offset, timeout=0)
             if not updates:
@@ -1260,6 +1840,8 @@ def poll_once(
                 queue_dir=queue_dir,
                 library_dir=library_dir,
                 tg_state_path=tg_state_path,
+                inside_monitor=inside_monitor,
+                wait_background=True,
             )
             return ctrl.process_updates(updates)
     except BlockingIOError:
@@ -1279,13 +1861,15 @@ def run_bot_loop(
     """Run interactive long-polling Telegram bot with inline buttons until Ctrl+C."""
     from .pipeline import load_restore_config
     from .platform_utils import file_lock
-    from .telegram_notify import load_credentials
+    from .telegram_notify import check_silence_alert, load_credentials
 
+    configure_logging()
     cfg = load_restore_config(config_path)
     creds = load_credentials(creds_path, cfg)
     if not creds:
+        logger.info("Telegram-бот не настроен; завершение с кодом 0 без перезапуска.")
         print("Сначала настрой Telegram-бота: python3 -m ymexport telegram --setup")
-        return 1
+        return 0
     lock_path = Path(tg_state_path).parent / ".telegram-bot.lock"
     try:
         with file_lock(lock_path):
@@ -1303,25 +1887,60 @@ def run_bot_loop(
             if send_welcome:
                 body, kb = ctrl.render_home()
                 api.send_message(creds[1], body, kb)
+            logger.info("Интерактивный Telegram-бот запущен.")
             print("Интерактивный Telegram-бот запущен (Ctrl+C для выхода).")
             backoff = 2
+            last_silence_check = 0.0
+            last_run_path = Path(state_path).parent / "last-run.json"
             while True:
                 try:
-                    st = _read_json(tg_state_path)
+                    now_mono = time.monotonic()
+                    if now_mono - last_silence_check >= 3600.0:
+                        last_silence_check = now_mono
+                        try:
+                            check_silence_alert(
+                                last_run_path=last_run_path,
+                                config=load_restore_config(config_path),
+                                creds_path=creds_path,
+                                state_path=tg_state_path,
+                            )
+                        except Exception as exc:
+                            logger.warning("Ошибка проверки сигнала молчания: %s", exc)
+                    st = read_json(tg_state_path)
                     offset = int(st["last_update_id"]) + 1 if st.get("last_update_id") else None
-                    updates = api.get_updates(offset=offset, timeout=25)
+                    updates = api.get_updates(offset=offset, timeout=25, raise_on_error=True)
+                    backoff = 2
                     if updates:
-                        backoff = 2
                         ctrl.process_updates(updates)
                     else:
                         time.sleep(0.5)
                 except KeyboardInterrupt:
+                    logger.info("Telegram-бот остановлен пользователем.")
                     print("\nTelegram-бот остановлен.")
                     return 0
+                except TelegramApiError as exc:
+                    if exc.status == 401:
+                        logger.error("Токен Telegram-бота отклонен (HTTP 401: %s). Останавливаю цикл опроса.", exc.description)
+                        print(f"Токен Telegram-бота недействителен (401): {exc.description}")
+                        return 0
+                    if exc.status == 409:
+                        logger.error("Конфликт опроса Telegram (HTTP 409: %s) – другой процесс уже читает getUpdates. Выход.", exc.description)
+                        print(f"Конфликт опроса Telegram (409): {exc.description}")
+                        return 0
+                    if exc.status == 429 and exc.retry_after:
+                        wait_s = max(1, min(120, int(exc.retry_after)))
+                        logger.warning("Telegram 429 Too Many Requests: жду %d с.", wait_s)
+                        time.sleep(wait_s)
+                        continue
+                    logger.warning("Ошибка Telegram API (%s), повтор через %d с: %s", exc.status, backoff, exc.description)
+                    time.sleep(backoff)
+                    backoff = min(60, backoff * 2)
                 except Exception as exc:
+                    logger.warning("Ошибка цикла бота (повтор через %d с): %s", backoff, exc)
                     print(f"Ошибка цикла бота (повтор через {backoff} с): {exc}", flush=True)
                     time.sleep(backoff)
-                    backoff = min(30, backoff * 2)
+                    backoff = min(60, backoff * 2)
     except BlockingIOError:
+        logger.info("Telegram-бот уже запущен в другом процессе.")
         print("Telegram-бот уже запущен в другом процессе.")
         return 0

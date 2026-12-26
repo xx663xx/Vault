@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 import shutil
 import subprocess
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 
 from .archive import now
 from .artwork import download_image, resolve_artwork
@@ -23,8 +25,16 @@ from .sources import (
     search_external_candidates,
     select_best_external_audio,
 )
+from .storage import (
+    blocking_file_lock,
+    invalidate_json_cache,
+    read_json,
+    update_json_locked,
+)
 from .transport import ApiError, dump_json
 from .yandex_write import YandexWriteClient
+
+logger = logging.getLogger("ymexport.pipeline")
 
 CONFIG_PATH = CONFIG_FILE
 DEFAULT_CONFIG = {
@@ -39,6 +49,7 @@ DEFAULT_CONFIG = {
     "ytdlp_auto_update_days": 30,
     "upgrade_ugc_to_yandex_catalog": True,
     "telegram_enabled": False,
+    "telegram_notify_level": "all",
     "telegram_chat_id": "",
 }
 
@@ -48,10 +59,7 @@ def load_manual_sources(library_dir: Path) -> dict[str, dict]:
     path = Path(library_dir) / "manual-sources.json"
     if not path.is_file():
         return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    raw = read_json(path)
     if not isinstance(raw, dict):
         return {}
     parsed: dict[str, dict] = {}
@@ -78,20 +86,45 @@ def load_manual_sources(library_dir: Path) -> dict[str, dict]:
     return parsed
 
 
-def load_restore_config(path: Path = CONFIG_PATH) -> dict:
+def remove_manual_source(track_id: str, library_dir: Path) -> bool:
+    """Remove a consumed manual source entry from manual-sources.json under a file lock."""
+    path = Path(library_dir) / "manual-sources.json"
+    if not path.is_file():
+        return False
+    tid = base_id(str(track_id).strip())
+    removed = False
+
+    def _mutate(data: dict) -> dict:
+        nonlocal removed
+        for key in list(data.keys()):
+            if isinstance(key, str) and not key.startswith("_") and base_id(key.strip()) == tid:
+                data.pop(key, None)
+                removed = True
+        return data
+
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {**DEFAULT_CONFIG, **data}
-    except (FileNotFoundError, ValueError, OSError):
-        pass
+        update_json_locked(path, _mutate)
+    except Exception as exc:
+        logger.warning("Не удалось очистить запись %s из manual-sources.json: %s", tid, exc)
+    return removed
+
+
+def load_restore_config(path: Path = CONFIG_PATH) -> dict:
+    data = read_json(path)
+    if data:
+        return {**DEFAULT_CONFIG, **data}
     return dict(DEFAULT_CONFIG)
 
 
 def save_restore_config(config: dict, path: Path = CONFIG_PATH) -> dict:
     merged = {**DEFAULT_CONFIG, **config}
     dump_json(path, merged)
+    invalidate_json_cache(path)
     return merged
+
+
+def _ledger_lock_path(output_dir: Path) -> Path:
+    return Path(output_dir) / ".restore-state.json.lock"
 
 
 def load_ledger(output_dir: Path, account_uid: str) -> dict:
@@ -106,9 +139,82 @@ def load_ledger(output_dir: Path, account_uid: str) -> dict:
     return {"schema": 1, "account_uid": str(account_uid), "updated_at": now(), "tracks": {}, "test_runs": {}}
 
 
+def _preserve_concurrent_ignore_flags(ledger: dict, disk_data: dict) -> None:
+    """Merge external ignore/unignore toggles made by Telegram bot while pipeline held ledger in memory."""
+    disk_tracks = disk_data.get("tracks") if isinstance(disk_data, dict) else None
+    if not isinstance(disk_tracks, dict):
+        return
+    mem_tracks = ledger.setdefault("tracks", {})
+    for tid, disk_entry in disk_tracks.items():
+        if not isinstance(disk_entry, dict):
+            continue
+        mem_entry = mem_tracks.get(tid)
+        if mem_entry is None:
+            if disk_entry.get("status") == "ignored":
+                mem_tracks[tid] = copy.deepcopy(disk_entry)
+            continue
+        disk_ign = str(disk_entry.get("ignored_at") or "")
+        mem_ign = str(mem_entry.get("ignored_at") or "")
+        disk_unign = str(disk_entry.get("unignored_at") or "")
+        mem_unign = str(mem_entry.get("unignored_at") or "")
+        if disk_entry.get("status") == "ignored" and disk_ign > mem_ign and disk_ign >= mem_unign:
+            mem_entry["status"] = "ignored"
+            mem_entry["ignored_at"] = disk_ign
+            if not disk_entry.get("preview_file"):
+                mem_entry["preview_file"] = ""
+            if not disk_entry.get("preview_source_file"):
+                mem_entry["preview_source_file"] = ""
+        elif (
+            mem_entry.get("status") == "ignored"
+            and disk_entry.get("status") != "ignored"
+            and disk_unign > mem_ign
+        ):
+            mem_entry["status"] = disk_entry.get("status") or "pending"
+            mem_entry["unignored_at"] = disk_unign
+            mem_entry.pop("ignored_at", None)
+
+
 def save_ledger(output_dir: Path, ledger: dict) -> None:
-    ledger["updated_at"] = now()
-    dump_json(Path(output_dir) / "restore-state.json", ledger)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ledger_path = output_dir / "restore-state.json"
+    with blocking_file_lock(_ledger_lock_path(output_dir)):
+        disk_data = read_json(ledger_path) if ledger_path.is_file() else {}
+        if disk_data and str(disk_data.get("account_uid") or "") == str(ledger.get("account_uid") or ""):
+            _preserve_concurrent_ignore_flags(ledger, disk_data)
+        ledger["updated_at"] = now()
+        dump_json(ledger_path, ledger)
+        invalidate_json_cache(ledger_path)
+
+
+def mutate_ledger_track(output_dir: Path, account_uid: str, track_id: str, mutator) -> dict:
+    """Atomically modify a single track entry in restore-state.json under the shared ledger lock."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ledger_path = output_dir / "restore-state.json"
+    tid = base_id(str(track_id))
+    with blocking_file_lock(_ledger_lock_path(output_dir)):
+        data = read_json(ledger_path) if ledger_path.is_file() else {}
+        if not data.get("account_uid"):
+            data["account_uid"] = str(account_uid)
+        data.setdefault("schema", 1)
+        data.setdefault("tracks", {})
+        data.setdefault("test_runs", {})
+        mutator(data["tracks"], tid)
+        data["updated_at"] = now()
+        dump_json(ledger_path, data)
+        invalidate_json_cache(ledger_path)
+        return data
+
+
+def is_track_ignored_on_disk(output_dir: Path, track_id: str) -> bool:
+    """Re-check on-disk restore-state.json to detect mid-run 'ignore' clicks from Telegram bot."""
+    ledger_path = Path(output_dir) / "restore-state.json"
+    if not ledger_path.is_file():
+        return False
+    disk = read_json(ledger_path)
+    entry = (disk.get("tracks") or {}).get(base_id(str(track_id))) or {}
+    return entry.get("status") == "ignored"
 
 
 def _destinations_from_event(state: dict, event: dict) -> dict[str, dict]:
@@ -212,6 +318,7 @@ def acquire_copy_source(
         matches,
         matches_isrc,
         probe,
+        probe_cached,
         save_catalog_cover,
         write_mp3,
     )
@@ -313,8 +420,10 @@ def acquire_copy_source(
     if library_dir.is_dir():
         local_sources = []
         for path in candidate_files(library_dir):
+            if path.name.startswith("telegram_"):
+                continue
             try:
-                local_sources.append((path, probe(path)))
+                local_sources.append((path, probe_cached(path)))
             except (OSError, ValueError, subprocess.SubprocessError):
                 continue
         cands = [(p, info) for p, info in local_sources if matches(info, tags)]
@@ -332,7 +441,7 @@ def acquire_copy_source(
             manual_file = Path(library_dir) / manual_file
         if manual_file.is_file():
             try:
-                file_info = probe(manual_file)
+                file_info = probe_cached(manual_file)
                 actual_dur_s = float(file_info["format"].get("duration") or 0)
                 if actual_dur_s < 5.0:
                     raise ValueError("Аудиофайл слишком короткий или поврежден.")
@@ -347,6 +456,7 @@ def acquire_copy_source(
                 entry.update(
                     status="low_audio_quality",
                     preview_file=str(manual_file),
+                    preview_source_file=str(manual_file),
                     last_error=f"Файл не прошел проверку качества ({q['quality_score']}/100, {reasons}).",
                 )
                 return entry
@@ -393,12 +503,14 @@ def acquire_copy_source(
         q = analyze_audio_quality(dl_path)
         entry["audio_quality"] = q
         if not manual_entry["skip_quality_check"] and not q.get("acceptable", True):
+            preview_source = _save_rejected_source(dl_path, output_dir, track_id)
             preview_path = _save_preview_audio(dl_path, output_dir, track_id)
             shutil.rmtree(dl_dir, ignore_errors=True)
             reasons = ", ".join(q.get("reject_reasons") or []) or "низкое качество звука"
             entry.update(
                 status="low_audio_quality",
                 preview_file=str(preview_path) if preview_path else "",
+                preview_source_file=str(preview_source) if preview_source else "",
                 last_error=(
                     f"Аудио по ручной ссылке не прошло проверку качества ({q['quality_score']}/100, {reasons}). "
                     'Можно добавить "skip_quality_check": true в manual-sources.json, если хочешь загрузить эту запись.'
@@ -437,14 +549,16 @@ def acquire_copy_source(
             if dl_meta and dl_meta.get("audio_quality"):
                 q = dl_meta["audio_quality"]
                 entry["audio_quality"] = q
-                # Keep a compact preview MP3 so user can listen in Telegram and decide whether to approve it.
+                # Keep original rejected file (for lossless approval) AND compact MP3 preview for Telegram audition.
                 rej = dl_meta.get("rejected_file")
                 rej_path = Path(rej) if rej and Path(rej).is_file() else None
+                preview_source = _save_rejected_source(rej_path, output_dir, track_id) if rej_path else None
                 preview_path = _save_preview_audio(rej_path, output_dir, track_id) if rej_path else None
                 shutil.rmtree(dl_dir, ignore_errors=True)
                 entry.update(
                     status="low_audio_quality",
                     preview_file=str(preview_path) if preview_path else "",
+                    preview_source_file=str(preview_source) if preview_source else "",
                     last_error=(
                         f"Все найденные копии ({len(compared)}) не прошли проверку качества звука: "
                         f"{err_msg} (лучший результат {q['quality_score']}/100)."
@@ -572,6 +686,21 @@ def _verify_existing_copy(client: YandexWriteClient, copy_track_id: str) -> bool
     return _check_existing_copy(client, copy_track_id) == "valid"
 
 
+def _cleanup_orphan_ugc_stub(client: YandexWriteClient, uid: str, playlist_kind: str, stub_id: str) -> None:
+    """Remove an empty/failed UGC stub from playlist before retrying with a fresh upload-url."""
+    if not stub_id or not playlist_kind:
+        return
+    try:
+        pl = client.get_playlist(uid, playlist_kind)
+        idx = _find_in_playlist(pl, stub_id)
+        if idx is not None:
+            client.change_playlist(uid, playlist_kind, pl["revision"], [
+                {"op": "delete", "from": idx, "to": idx + 1},
+            ])
+    except Exception as exc:
+        logger.debug("Не удалось удалить пустую UGC-заготовку %s из %s:%s: %s", stub_id, uid, playlist_kind, exc)
+
+
 def _ensure_ugc_uploaded(
     client: YandexWriteClient,
     uid: str,
@@ -605,12 +734,19 @@ def _ensure_ugc_uploaded(
         save_ledger(output_dir, ledger)
 
         try:
-            client.ugc_upload_file(upload_info["post-target"], mp3_path, filename=filename)
+            # Single upload attempt per upload-url so outer retry doesn't multiply into 2x3=6 uploads.
+            try:
+                client.ugc_upload_file(upload_info["post-target"], mp3_path, filename=filename, attempts=1)
+            except TypeError:
+                client.ugc_upload_file(upload_info["post-target"], mp3_path, filename=filename)
             last_upload_exc = None
             break
         except ApiError as exc:
             last_upload_exc = exc
             if upload_try == 0 and exc.status in (None, 429, 500, 502, 503, 504):
+                _cleanup_orphan_ugc_stub(client, uid, upload_playlist_kind, copy_id)
+                entry["copy_track_id"] = ""
+                save_ledger(output_dir, ledger)
                 notify(f"[{entry['source_track_id']}] Сервер загрузки Яндекса оборвал прием; запрашиваю новый адрес загрузки...")
                 continue
             raise
@@ -688,13 +824,46 @@ def _apply_owned_playlist(
 
 
 def _dir_signature(directory: Path) -> str:
+    """Signature of generic local audio files only (ignoring manual-sources.json, dotfiles, locks, and telegram_*)."""
     if not directory.is_dir():
         return ""
-    items = sorted(
-        f"{p.relative_to(directory)}:{p.stat().st_size}:{int(p.stat().st_mtime)}"
-        for p in directory.rglob("*") if p.is_file() and not p.is_symlink()
-    )
+    items = []
+    for p in directory.rglob("*"):
+        if not p.is_file() or p.is_symlink():
+            continue
+        name = p.name
+        if (
+            name == "manual-sources.json"
+            or name.startswith(".")
+            or name.endswith(".lock")
+            or name.startswith("telegram_")
+        ):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        items.append(f"{p.relative_to(directory)}:{st.st_size}:{int(st.st_mtime)}")
+    items.sort()
     return "|".join(items)
+
+
+def _manual_entry_signature(manual_entry: dict | None, library_dir: Path) -> str:
+    """Per-track manual source signature so adding a link/file for track A only resets cooldown for track A."""
+    if not manual_entry:
+        return ""
+    file_part = ""
+    if manual_entry.get("file"):
+        f = Path(manual_entry["file"])
+        if not f.is_absolute():
+            f = Path(library_dir) / f
+        file_part = f"{manual_entry['file']}:{_file_signature(f)}"
+    return "|".join([
+        str(manual_entry.get("url") or ""),
+        file_part,
+        str(manual_entry.get("cover_url") or ""),
+        "1" if manual_entry.get("skip_quality_check") else "0",
+    ])
 
 
 def _file_signature(path: Path) -> str:
@@ -702,6 +871,24 @@ def _file_signature(path: Path) -> str:
         return ""
     st = path.stat()
     return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def _save_rejected_source(source_path: Path, output_dir: Path, track_id: str) -> Path | None:
+    """Preserve the original rejected candidate audio file without re-encoding so approval avoids double lossy transcoding."""
+    try:
+        src = Path(source_path)
+        if not src.is_file():
+            return None
+        previews_dir = Path(output_dir) / "previews"
+        previews_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(track_id))
+        ext = src.suffix.lower() or ".audio"
+        target = previews_dir / f"{safe_id}.orig{ext}"
+        shutil.copy2(src, target)
+        return target if target.is_file() else None
+    except Exception as exc:
+        logger.debug("Не удалось сохранить исходник отклоненного файла %s: %s", track_id, exc)
+        return None
 
 
 def _save_preview_audio(source_path: Path, output_dir: Path, track_id: str) -> Path | None:
@@ -725,36 +912,119 @@ def _save_preview_audio(source_path: Path, output_dir: Path, track_id: str) -> P
         if target.is_file() and target.stat().st_size <= 18 * 1024 * 1024:
             return target
         target.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Не удалось собрать предпрослушку %s: %s", track_id, exc)
     return None
 
 
-def _cleanup_track_artifacts(output_dir: Path, entry: dict) -> None:
-    """Remove temporary downloaded audio, preview, and prepared MP3 once the track is confirmed restored."""
-    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", entry["source_track_id"])
+def _cleanup_track_artifacts(output_dir: Path, entry: dict, *, library_dir: Path | None = None) -> None:
+    """Remove temporary downloaded audio, previews, prepared MP3, and consumed manual sources after restore."""
+    tid = str(entry["source_track_id"])
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", tid)
     dl_dir = Path(output_dir) / "downloads" / safe_id
     if dl_dir.exists():
         shutil.rmtree(dl_dir, ignore_errors=True)
-    prepared = entry.get("prepared_file")
-    if prepared:
-        Path(prepared).unlink(missing_ok=True)
-        entry["prepared_file"] = ""
-    preview = entry.get("preview_file")
-    if preview:
-        Path(preview).unlink(missing_ok=True)
-        entry["preview_file"] = ""
+    for field in ("prepared_file", "preview_file", "preview_source_file"):
+        fpath = entry.get(field)
+        if fpath:
+            Path(fpath).unlink(missing_ok=True)
+            entry[field] = ""
+    if library_dir is not None:
+        lib = Path(library_dir)
+        remove_manual_source(tid, lib)
+        if lib.is_dir():
+            for tg_file in lib.glob(f"telegram_{safe_id}.*"):
+                if tg_file.is_file():
+                    tg_file.unlink(missing_ok=True)
     entry["cleaned_up_at"] = now()
 
 
-def _cooldown_active(entry: dict, library_sig: str, cookies_sig: str) -> bool:
+def cleanup_orphaned_artifacts(output_dir: Path, library_dir: Path, ledger: dict | None = None) -> dict:
+    """Housekeeping: clean stale covers, orphaned telegram_* audio files, and dangling manual-sources entries."""
+    removed = {"covers": 0, "telegram_files": 0, "manual_entries": 0}
+    tracks = (ledger or {}).get("tracks") or {}
+
+    # 1. Clean covers not referenced by any active non-restored queue entry.
+    covers_dir = Path(output_dir) / "covers"
+    if covers_dir.is_dir():
+        active_covers: set[Path] = set()
+        for item in tracks.values():
+            if item.get("status") not in ("restored", "ignored", "available_again"):
+                cf = item.get("cover_file")
+                if cf:
+                    try:
+                        active_covers.add(Path(cf).resolve())
+                    except OSError:
+                        pass
+        for path in covers_dir.iterdir():
+            if path.is_file() and path.resolve() not in active_covers:
+                try:
+                    path.unlink()
+                    removed["covers"] += 1
+                except OSError:
+                    pass
+
+    # 2. Clean orphaned telegram_<id>.* files for already restored or ignored tracks.
+    lib = Path(library_dir)
+    if lib.is_dir():
+        done_ids = {
+            re.sub(r"[^A-Za-z0-9_-]", "_", str(tid))
+            for tid, item in tracks.items()
+            if item.get("status") in ("restored", "ignored", "available_again")
+        }
+        for path in lib.glob("telegram_*.*"):
+            if not path.is_file():
+                continue
+            stem = path.stem[len("telegram_"):]
+            if stem in done_ids:
+                try:
+                    path.unlink()
+                    removed["telegram_files"] += 1
+                except OSError:
+                    pass
+
+    # 3. Clean manual-sources.json entries for already-restored tracks or missing local files.
+    ms_path = lib / "manual-sources.json"
+    if ms_path.is_file():
+        def _prune_manual(data: dict) -> dict:
+            for key in list(data.keys()):
+                if not isinstance(key, str) or key.startswith("_"):
+                    continue
+                tid = base_id(key.strip())
+                item = tracks.get(tid) or {}
+                val = data.get(key)
+                if item.get("status") in ("restored", "ignored", "available_again"):
+                    data.pop(key, None)
+                    removed["manual_entries"] += 1
+                    continue
+                if isinstance(val, dict) and val.get("file") and not val.get("url"):
+                    fpath = Path(val["file"])
+                    if not fpath.is_absolute():
+                        fpath = lib / fpath
+                    if not fpath.is_file():
+                        data.pop(key, None)
+                        removed["manual_entries"] += 1
+            return data
+
+        try:
+            update_json_locked(ms_path, _prune_manual)
+        except Exception as exc:
+            logger.debug("Ошибка очистки manual-sources.json: %s", exc)
+    return removed
+
+
+def _cooldown_active(entry: dict, library_sig: str, cookies_sig: str, manual_sig: str = "") -> bool:
     if entry.get("status") not in ("source_not_found", "low_audio_quality"):
         return False
     next_retry = entry.get("next_retry_at")
     if not next_retry:
         return False
-    # Break cooldown immediately if user added local files or updated YouTube cookies.
-    if entry.get("retry_library_sig", "") != library_sig or entry.get("retry_cookies_sig", "") != cookies_sig:
+    # Break cooldown immediately if generic local audio files, YouTube cookies, or THIS track's manual source changed.
+    if (
+        entry.get("retry_library_sig", "") != library_sig
+        or entry.get("retry_cookies_sig", "") != cookies_sig
+        or entry.get("retry_manual_sig", "") != manual_sig
+    ):
         return False
     try:
         target = datetime.fromisoformat(next_retry)
@@ -765,11 +1035,12 @@ def _cooldown_active(entry: dict, library_sig: str, cookies_sig: str) -> bool:
         return False
 
 
-def _set_retry_cooldown(entry: dict, days: int, library_sig: str, cookies_sig: str) -> None:
+def _set_retry_cooldown(entry: dict, days: int, library_sig: str, cookies_sig: str, manual_sig: str = "") -> None:
     if days > 0 and entry.get("status") in ("source_not_found", "low_audio_quality"):
         entry["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
         entry["retry_library_sig"] = library_sig
         entry["retry_cookies_sig"] = cookies_sig
+        entry["retry_manual_sig"] = manual_sig
     else:
         entry.pop("next_retry_at", None)
 
@@ -782,6 +1053,7 @@ def apply_track_restore(
     output_dir: Path,
     *,
     cleanup_after_restore: bool = True,
+    library_dir: Path | None = None,
     notify=print,
 ) -> dict:
     """Apply all unfinished destinations for a track with live pre-checks and crash recovery."""
@@ -928,7 +1200,9 @@ def apply_track_restore(
         entry["last_error"] = ""
         entry.pop("next_retry_at", None)
         if cleanup_after_restore:
-            _cleanup_track_artifacts(output_dir, entry)
+            _cleanup_track_artifacts(output_dir, entry, library_dir=library_dir)
+        elif library_dir is not None:
+            remove_manual_source(entry["source_track_id"], library_dir)
     elif any(d.get("status") == "done" for d in writable):
         entry["status"] = "partial"
     else:
@@ -986,99 +1260,211 @@ def _phrase_in_text(phrase: str, haystack: str) -> bool:
     return bool(re.search(r"(?:^|\s)" + re.escape(phrase) + r"(?:$|\s)", haystack))
 
 
-def find_present_library_copy(state: dict, meta: dict, *, exclude_track_id: str = "") -> tuple[str, dict] | None:
-    """Detect whether the user already has an available copy (manual UGC upload or catalog duplicate) in their library."""
-    from .matching import normalize, similarity
-    from .sources import artist_match_score, clean_title_core, ext_version_flags, numbers_in, split_artists_list
+class _IndexedPresentTrack:
+    __slots__ = (
+        "tid", "base_tid", "rec", "is_upload", "title", "ver", "fn", "album",
+        "artists", "dur", "isrc", "blob_norm", "blob_tr", "base_norm", "base_tr",
+        "fn_tr", "core", "nums_base", "nums_core", "flags",
+    )
 
-    src_title = str(meta.get("title") or "")
-    src_ver = str(meta.get("version") or "")
-    src_album = str(meta.get("album") or "")
-    src_artists = split_artists_list(meta.get("artists") or meta.get("artist") or [])
-    src_dur = meta.get("duration_ms") or 0
-    src_isrc = normalize(meta.get("isrc") or "")
-    if not src_title or not src_artists:
+    def __init__(self, ptid: str, prec: dict):
+        from .matching import normalize
+        from .sources import clean_title_core, ext_version_flags, numbers_in, split_artists_list
+
+        pm = prec.get("metadata") or {}
+        self.tid = str(ptid)
+        self.base_tid = base_id(ptid)
+        self.rec = prec
+        self.is_upload = bool(pm.get("is_upload") or pm.get("filename"))
+        self.title = str(pm.get("title") or "")
+        self.ver = str(pm.get("version") or "")
+        self.fn = str(pm.get("filename") or "")
+        self.album = str(pm.get("album") or "")
+        self.artists = split_artists_list(pm.get("artists") or [])
+        self.dur = pm.get("duration_ms") or 0
+        self.isrc = normalize(pm.get("isrc") or "")
+        self.flags = ext_version_flags(self.title, self.ver, album=self.album)
+        if self.is_upload:
+            blob_raw = " ".join([self.title, self.fn, *self.artists])
+            self.blob_norm = normalize(blob_raw)
+            self.blob_tr = _translit_norm(blob_raw)
+            stripped = _strip_all_brackets(self.title or self.fn)
+            self.base_norm = normalize(stripped)
+            self.base_tr = _translit_norm(stripped)
+            self.fn_tr = _translit_norm(self.fn)
+            self.nums_base = numbers_in(self.base_norm)
+            self.core = ""
+            self.nums_core = []
+        else:
+            self.blob_norm = ""
+            self.blob_tr = ""
+            self.base_norm = ""
+            self.base_tr = ""
+            self.fn_tr = ""
+            self.nums_base = []
+            self.core = clean_title_core(self.title, self.ver, album=self.album)
+            self.nums_core = numbers_in(self.core)
+
+
+class PresentLibraryIndex:
+    """Pre-indexed lookup of available ('present') tracks so list_existing_unavailable runs in ~O(U) instead of O(U*T)."""
+
+    def __init__(self, state: dict):
+        from .matching import normalize
+
+        self.by_isrc: dict[str, list[_IndexedPresentTrack]] = {}
+        self.by_artist_token: dict[str, list[_IndexedPresentTrack]] = {}
+        self.by_title_token: dict[str, list[_IndexedPresentTrack]] = {}
+        self.uploads: list[_IndexedPresentTrack] = []
+        self.all_present: list[_IndexedPresentTrack] = []
+
+        for ptid, prec in (state.get("tracks") or {}).items():
+            if not isinstance(prec, dict) or prec.get("status") != "present":
+                continue
+            item = _IndexedPresentTrack(str(ptid), prec)
+            self.all_present.append(item)
+            if item.isrc:
+                self.by_isrc.setdefault(item.isrc, []).append(item)
+            if item.is_upload:
+                self.uploads.append(item)
+                tokens = set(item.blob_norm.split()) | set(item.blob_tr.split())
+                for tok in tokens:
+                    if len(tok) >= 3:
+                        self.by_artist_token.setdefault(tok, []).append(item)
+            else:
+                for a in item.artists:
+                    for tok in normalize(a).split():
+                        if len(tok) >= 2:
+                            self.by_artist_token.setdefault(tok, []).append(item)
+                for tok in item.core.split():
+                    if len(tok) >= 3:
+                        self.by_title_token.setdefault(tok, []).append(item)
+
+    def find_copy(self, meta: dict, *, exclude_track_id: str = "") -> tuple[str, dict] | None:
+        from .matching import normalize, similarity
+        from .sources import artist_match_score, clean_title_core, ext_version_flags, numbers_in, split_artists_list
+
+        src_title = str(meta.get("title") or "")
+        src_ver = str(meta.get("version") or "")
+        src_album = str(meta.get("album") or "")
+        src_artists = split_artists_list(meta.get("artists") or meta.get("artist") or [])
+        src_dur = meta.get("duration_ms") or 0
+        src_isrc = normalize(meta.get("isrc") or "")
+        if not src_title or not src_artists:
+            return None
+
+        src_core = clean_title_core(src_title, src_ver, album=src_album)
+        src_base = normalize(_strip_all_brackets(src_title)) or src_core
+        src_base_tr = _translit_norm(_strip_all_brackets(src_title)) or _translit_norm(src_core)
+        src_nums = numbers_in(src_base)
+        src_core_nums = numbers_in(src_core)
+        src_flags = ext_version_flags(src_title, src_ver, album=src_album)
+        src_artists_norm = [normalize(a) for a in src_artists if normalize(a)]
+        src_artists_tr = [_translit_norm(a) for a in src_artists if _translit_norm(a)]
+        excl = base_id(exclude_track_id) if exclude_track_id else ""
+
+        # Gather candidate subset via inverted index (ISRC + artist tokens + title tokens + small uploads pool).
+        candidates: list[_IndexedPresentTrack] = []
+        seen: set[int] = set()
+
+        def _add(pool: list[_IndexedPresentTrack] | None) -> None:
+            if not pool:
+                return
+            for entry in pool:
+                eid = id(entry)
+                if eid not in seen:
+                    seen.add(eid)
+                    candidates.append(entry)
+
+        if src_isrc:
+            _add(self.by_isrc.get(src_isrc))
+        for a in src_artists_norm:
+            for tok in a.split():
+                if len(tok) >= 2:
+                    _add(self.by_artist_token.get(tok))
+        for a in src_artists_tr:
+            for tok in a.split():
+                if len(tok) >= 3:
+                    _add(self.by_artist_token.get(tok))
+        for tok in src_core.split():
+            if len(tok) >= 3:
+                _add(self.by_title_token.get(tok))
+        # Always include uploads if there are relatively few (covers short/fuzzy artist typos).
+        if len(self.uploads) <= 150:
+            _add(self.uploads)
+
+        for p in candidates:
+            if excl and p.base_tid == excl:
+                continue
+            if p.is_upload:
+                artist_ok = (
+                    (bool(p.artists) and artist_match_score(src_artists, p.artists) >= 0.85)
+                    or any(len(a) >= 3 and _phrase_in_text(a, p.blob_norm) for a in src_artists_norm)
+                    or any(len(a) >= 3 and _phrase_in_text(a, p.blob_tr) for a in src_artists_tr)
+                )
+                if not artist_ok:
+                    continue
+                title_ok = (
+                    (src_nums == p.nums_base and similarity(src_base, p.base_norm) >= 0.85)
+                    or (src_nums == p.nums_base and similarity(src_base_tr, p.base_tr) >= 0.85)
+                    or _phrase_in_text(src_base, p.blob_norm)
+                    or _phrase_in_text(src_base_tr, p.fn_tr)
+                )
+                if not title_ok:
+                    continue
+                extra_flags = p.flags - src_flags - {"mixed"}
+                if extra_flags:
+                    continue
+                if src_dur and p.dur and abs(p.dur - src_dur) > max(15000, src_dur * 0.15):
+                    continue
+                return p.tid, p.rec
+            else:
+                if src_isrc and p.isrc:
+                    if src_isrc == p.isrc and (not src_dur or not p.dur or abs(p.dur - src_dur) <= 5000):
+                        return p.tid, p.rec
+                    continue
+                if not p.core or src_core_nums != p.nums_core:
+                    continue
+                if similarity(src_core, p.core) < 0.92:
+                    continue
+                if src_flags != p.flags:
+                    continue
+                if not p.artists:
+                    continue
+                primary_ok = similarity(src_artists[0], p.artists[0]) >= 0.85 or any(
+                    similarity(src_artists[0], pa) >= 0.90 for pa in p.artists
+                )
+                if not primary_ok or artist_match_score(src_artists, p.artists) < 0.85:
+                    continue
+                if src_dur and p.dur and abs(p.dur - src_dur) > 5000:
+                    continue
+                return p.tid, p.rec
         return None
 
-    src_core = clean_title_core(src_title, src_ver, album=src_album)
-    src_base = normalize(_strip_all_brackets(src_title)) or src_core
-    src_base_tr = _translit_norm(_strip_all_brackets(src_title)) or _translit_norm(src_core)
-    src_nums = numbers_in(src_base)
-    src_flags = ext_version_flags(src_title, src_ver, album=src_album)
-    src_artists_norm = [normalize(a) for a in src_artists if normalize(a)]
-    src_artists_tr = [_translit_norm(a) for a in src_artists if _translit_norm(a)]
-    excl = base_id(exclude_track_id) if exclude_track_id else ""
 
-    for ptid, prec in (state.get("tracks") or {}).items():
-        if prec.get("status") != "present":
-            continue
-        if excl and base_id(ptid) == excl:
-            continue
-        pm = prec.get("metadata") or {}
-        p_is_upload = bool(pm.get("is_upload") or pm.get("filename"))
-        p_title = str(pm.get("title") or "")
-        p_ver = str(pm.get("version") or "")
-        p_fn = str(pm.get("filename") or "")
-        p_album = str(pm.get("album") or "")
-        p_artists = split_artists_list(pm.get("artists") or [])
-        p_dur = pm.get("duration_ms") or 0
-        p_isrc = normalize(pm.get("isrc") or "")
+_PRESENT_INDEX_CACHE: dict[tuple[int, str, int], PresentLibraryIndex] = {}
+_PRESENT_INDEX_LOCK = Lock()
 
-        if p_is_upload:
-            # Manual user upload: allow transliterated filenames, truncated tags, or single co-artist credit.
-            p_blob_norm = normalize(" ".join([p_title, p_fn, *p_artists]))
-            p_blob_tr = _translit_norm(" ".join([p_title, p_fn, *p_artists]))
-            artist_ok = (
-                (bool(p_artists) and artist_match_score(src_artists, p_artists) >= 0.85)
-                or any(len(a) >= 3 and _phrase_in_text(a, p_blob_norm) for a in src_artists_norm)
-                or any(len(a) >= 3 and _phrase_in_text(a, p_blob_tr) for a in src_artists_tr)
-            )
-            if not artist_ok:
-                continue
-            p_base = normalize(_strip_all_brackets(p_title or p_fn))
-            p_base_tr = _translit_norm(_strip_all_brackets(p_title or p_fn))
-            p_fn_tr = _translit_norm(p_fn)
-            title_ok = (
-                (src_nums == numbers_in(p_base) and similarity(src_base, p_base) >= 0.85)
-                or (src_nums == numbers_in(p_base_tr) and similarity(src_base_tr, p_base_tr) >= 0.85)
-                or _phrase_in_text(src_base, p_blob_norm)
-                or _phrase_in_text(src_base_tr, p_fn_tr)
-            )
-            if not title_ok:
-                continue
-            # Reject if user's upload introduces an incompatible version (e.g. slowed/instrumental when source wasn't).
-            p_flags = ext_version_flags(p_title, p_ver, album=p_album)
-            extra_flags = p_flags - src_flags - {"mixed"}
-            if extra_flags:
-                continue
-            if src_dur and p_dur and abs(p_dur - src_dur) > max(15000, src_dur * 0.15):
-                continue
-            return str(ptid), prec
-        else:
-            # Official catalog track in user's library: require strict exact-version & primary-artist match.
-            if src_isrc and p_isrc:
-                if src_isrc == p_isrc and (not src_dur or not p_dur or abs(p_dur - src_dur) <= 5000):
-                    return str(ptid), prec
-                continue
-            p_core = clean_title_core(p_title, p_ver, album=p_album)
-            if not p_core or src_nums != numbers_in(p_core):
-                continue
-            if similarity(src_core, p_core) < 0.92:
-                continue
-            p_flags = ext_version_flags(p_title, p_ver, album=p_album)
-            if src_flags != p_flags:
-                continue
-            if not p_artists:
-                continue
-            primary_ok = similarity(src_artists[0], p_artists[0]) >= 0.85 or any(
-                similarity(src_artists[0], pa) >= 0.90 for pa in p_artists
-            )
-            if not primary_ok or artist_match_score(src_artists, p_artists) < 0.85:
-                continue
-            if src_dur and p_dur and abs(p_dur - src_dur) > 5000:
-                continue
-            return str(ptid), prec
-    return None
+
+def get_present_library_index(state: dict) -> PresentLibraryIndex:
+    """Return a cached PresentLibraryIndex for state (keyed by state identity, updated_at, track count)."""
+    tracks = state.get("tracks") or {}
+    key = (id(state), str(state.get("updated_at") or ""), len(tracks))
+    with _PRESENT_INDEX_LOCK:
+        cached = _PRESENT_INDEX_CACHE.get(key)
+        if cached is not None:
+            return cached
+    index = PresentLibraryIndex(state)
+    with _PRESENT_INDEX_LOCK:
+        if len(_PRESENT_INDEX_CACHE) >= 4:
+            _PRESENT_INDEX_CACHE.clear()
+        _PRESENT_INDEX_CACHE[key] = index
+    return index
+
+
+def find_present_library_copy(state: dict, meta: dict, *, exclude_track_id: str = "") -> tuple[str, dict] | None:
+    """Detect whether the user already has an available copy (manual UGC upload or catalog duplicate) in their library."""
+    return get_present_library_index(state).find_copy(meta, exclude_track_id=exclude_track_id)
 
 
 def list_existing_unavailable(state: dict, *, ledger: dict | None = None, include_duplicates: bool = False) -> list[dict]:
@@ -1089,6 +1475,7 @@ def list_existing_unavailable(state: dict, *, ledger: dict | None = None, includ
         if ev.get("kind") == "platform_unavailable"
     }
     ledger_tracks = (ledger or {}).get("tracks") or {}
+    present_index = None if include_duplicates else get_present_library_index(state)
     items = []
     for tid, track in (state.get("tracks") or {}).items():
         tid_s = str(tid)
@@ -1100,7 +1487,7 @@ def list_existing_unavailable(state: dict, *, ledger: dict | None = None, includ
         if led_item.get("status") in ("restored", "ignored"):
             continue
         meta = track.get("metadata") or {}
-        if not include_duplicates and find_present_library_copy(state, meta, exclude_track_id=tid_s):
+        if present_index is not None and present_index.find_copy(meta, exclude_track_id=tid_s):
             continue
         memberships = track.get("memberships") or track.get("historical_memberships") or {}
         items.append({
@@ -1369,6 +1756,7 @@ def run_restore_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     library_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     library_sig = _dir_signature(library_dir)
+    manual_sources_map = load_manual_sources(library_dir)
     browser_cfg = str(load_restore_config().get("youtube_cookies_browser") or "").strip().lower()
     cookies_sig = f"{_file_signature(YOUTUBE_COOKIES_FILE)}|browser:{browser_cfg}"
 
@@ -1412,8 +1800,9 @@ def run_restore_pipeline(
             entry = build_track_entry(state, track_id, event, ledger["tracks"].get(track_id))
             ledger["tracks"][track_id] = entry
 
-            # Skip tracks explicitly ignored by the user unless they manually targeted this track_id.
-            if entry.get("status") == "ignored" and not only_track_id:
+            # Skip tracks explicitly ignored by the user (including mid-run clicks) unless manually targeted.
+            if not only_track_id and (entry.get("status") == "ignored" or is_track_ignored_on_disk(output_dir, track_id)):
+                entry["status"] = "ignored"
                 continue
 
             # If the user already restored this track manually in their library (available copy exists),
@@ -1446,7 +1835,7 @@ def run_restore_pipeline(
             # If already completely restored and verified, ensure temporary files are cleaned and check official upgrade.
             if entry.get("status") == "restored" and entry.get("playback_verified"):
                 if cleanup_after_restore and not entry.get("cleaned_up_at"):
-                    _cleanup_track_artifacts(output_dir, entry)
+                    _cleanup_track_artifacts(output_dir, entry, library_dir=library_dir)
                     save_ledger(output_dir, ledger)
                 if apply_writes and upgrade_ugc_to_yandex_catalog and entry.get("strategy") == "ugc_upload":
                     if upgrade_ugc_to_yandex_official(
@@ -1456,8 +1845,10 @@ def run_restore_pipeline(
                         upgraded_ids.append(track_id)
                 continue
 
-            # Respect cooldown for previously unfound / low-quality tracks unless local files or cookies changed.
-            if not force_retry and _cooldown_active(entry, library_sig, cookies_sig):
+            # Respect cooldown for previously unfound / low-quality tracks unless local files, cookies,
+            # or THIS track's manual source changed.
+            manual_sig = _manual_entry_signature(manual_sources_map.get(base_id(track_id)), library_dir)
+            if not force_retry and _cooldown_active(entry, library_sig, cookies_sig, manual_sig):
                 continue
 
             # Re-verify source track ID before restoring.
@@ -1512,15 +1903,23 @@ def run_restore_pipeline(
                         allow_external=allow_external,
                         notify=notify,
                     )
-                    _set_retry_cooldown(entry, retry_not_found_days, library_sig, cookies_sig)
+                    _set_retry_cooldown(entry, retry_not_found_days, library_sig, cookies_sig, manual_sig)
                     save_ledger(output_dir, ledger)
+
+            # Re-check if user clicked 'Не восстанавливать' while audio was downloading.
+            if not only_track_id and is_track_ignored_on_disk(output_dir, track_id):
+                entry["status"] = "ignored"
+                save_ledger(output_dir, ledger)
+                continue
 
             if apply_writes and entry.get("status") in ("ready", "copy_ready", "partial", "failed"):
                 if entry.get("strategy") in ("ugc_upload", "yandex_catalog"):
                     try:
                         apply_track_restore(
                             client, uid, entry, ledger, output_dir,
-                            cleanup_after_restore=cleanup_after_restore, notify=notify,
+                            cleanup_after_restore=cleanup_after_restore,
+                            library_dir=library_dir,
+                            notify=notify,
                         )
                     except ApiError as exc:
                         entry.update(status="failed", last_error=str(exc))
@@ -1650,3 +2049,230 @@ def run_test_playlist(
         ledger["tracks"][chosen_entry["source_track_id"]] = chosen_entry
         save_ledger(output_dir, ledger)
         return test_record
+
+
+def build_dry_run_summary(
+    state: dict,
+    library_dir: Path,
+    output_dir: Path,
+    *,
+    ledger: dict | None = None,
+    include_existing_unavailable: bool = False,
+) -> dict:
+    """Preview what auto-restore would write without modifying the Yandex Music account."""
+    uid = str(state.get("account_uid") or "")
+    active_ledger = ledger if ledger is not None else (load_ledger(output_dir, uid) if uid else {"tracks": {}})
+    losses = _latest_loss_events(state, include_existing_unavailable=include_existing_unavailable)
+    manual_sources = load_manual_sources(Path(library_dir))
+    ledger_tracks = active_ledger.get("tracks") or {}
+
+    planned_tracks: list[dict] = []
+    affected_playlists: set[str] = set()
+    source_counts: Counter = Counter()
+
+    for tid, event in losses.items():
+        track = (state.get("tracks") or {}).get(tid)
+        if not track or track.get("status") != "unavailable":
+            continue
+        existing = ledger_tracks.get(tid) or {}
+        if existing.get("status") in ("restored", "ignored", "available_again"):
+            continue
+        entry = build_track_entry(state, tid, event, existing)
+        writable = [
+            d for d in (entry.get("destinations") or {}).values()
+            if d.get("kind") in ("owned_playlist", "likes") and d.get("status") not in ("done", "playlist_deleted")
+        ]
+        if not writable:
+            continue
+        for d in writable:
+            affected_playlists.add(d.get("title") or d.get("id"))
+
+        src_label = "поиск (Яндекс / SoundCloud / YouTube / Bandcamp)"
+        origin = existing.get("source_origin") or ""
+        if existing.get("status") in ("ready", "copy_ready", "partial") and origin:
+            src_label = {
+                "yandex_catalog": "дубликат в Яндексе (готов)",
+                "soundcloud": "SoundCloud (готов)",
+                "youtube": "YouTube (готов)",
+                "bandcamp": "Bandcamp (готов)",
+                "manual_url": "ручная ссылка (готов)",
+                "manual_file": "ручной файл (готов)",
+                "local_library": "локальный файл (готов)",
+            }.get(origin, origin)
+        elif base_id(tid) in manual_sources:
+            ms = manual_sources[base_id(tid)]
+            src_label = "ручной файл" if ms.get("file") else "ручная ссылка"
+        source_counts[src_label] += 1
+        planned_tracks.append({
+            "track_id": tid,
+            "title": entry.get("title") or tid,
+            "artist": entry.get("artist") or "",
+            "source": src_label,
+            "destinations": [d.get("title") or d.get("id") for d in writable],
+        })
+
+    if not planned_tracks:
+        text = "Пробный прогон: сейчас нет пропавших треков для записи в аккаунт. При появлении новых пропаж Vault будет восстанавливать их автоматически."
+    else:
+        src_parts = [f"{name} ({cnt})" for name, cnt in source_counts.most_common()]
+        sample = [f"• {t['artist']} – {t['title']} ({t['source']})" for t in planned_tracks[:6]]
+        if len(planned_tracks) > 6:
+            sample.append(f"…и еще {len(planned_tracks) - 6}")
+        text = (
+            f"Пробный прогон (без записи в аккаунт):\n"
+            f"Треков к восстановлению: {len(planned_tracks)}\n"
+            f"Затронутых коллекций/плейлистов: {len(affected_playlists)}\n"
+            f"Источники: {', '.join(src_parts)}\n\n"
+            + "\n".join(sample)
+        )
+    return {
+        "track_count": len(planned_tracks),
+        "playlist_count": len(affected_playlists),
+        "playlists": sorted(affected_playlists),
+        "sources": dict(source_counts),
+        "tracks": planned_tracks,
+        "text": text,
+    }
+
+
+def list_deleted_playlists(state: dict, ledger: dict | None = None) -> list[dict]:
+    """Find owned playlists marked 'playlist_deleted' in the ledger that can be recreated from state.json."""
+    account_uid = str(state.get("account_uid") or "")
+    deleted_ids: dict[str, str] = {}
+    for item in ((ledger or {}).get("tracks") or {}).values():
+        for cid, dest in (item.get("destinations") or {}).items():
+            if dest.get("status") == "playlist_deleted" and dest.get("kind") == "owned_playlist":
+                if not dest.get("recreated_playlist_id"):
+                    deleted_ids[str(cid)] = str(dest.get("title") or cid)
+
+    if not deleted_ids:
+        return []
+
+    collections = {str(c.get("id")): c for c in (state.get("collections") or []) if isinstance(c, dict)}
+    tracks = state.get("tracks") or {}
+    result = []
+    for cid, fallback_title in deleted_ids.items():
+        if ":" not in cid:
+            continue
+        owner_uid = cid.split(":", 1)[0]
+        if account_uid and owner_uid != account_uid:
+            continue
+        col = collections.get(cid) or {}
+        title = str(col.get("title") or fallback_title or cid)
+        count = 0
+        for rec in tracks.values():
+            members = rec.get("historical_memberships") or rec.get("memberships") or {}
+            if cid in members:
+                count += 1
+        result.append({
+            "playlist_id": cid,
+            "title": title,
+            "visibility": str(col.get("visibility") or "private"),
+            "track_count": count,
+        })
+    result.sort(key=lambda x: x["title"].lower())
+    return result
+
+
+def restore_deleted_playlist(
+    client: YandexWriteClient,
+    state: dict,
+    ledger: dict,
+    output_dir: Path,
+    playlist_id: str,
+    *,
+    notify=print,
+) -> dict:
+    """Recreate a deleted owned playlist from the last snapshot in state.json with exact track order."""
+    uid = client.account_uid()
+    if str(uid) != str(state.get("account_uid") or ""):
+        raise ApiError("Аккаунт Яндекса отличается от аккаунта каталога.")
+
+    cid = str(playlist_id)
+    collections = {str(c.get("id")): c for c in (state.get("collections") or []) if isinstance(c, dict)}
+    col = collections.get(cid) or {}
+    title = str(col.get("title") or "")
+    visibility = str(col.get("visibility") or "private")
+    if visibility not in ("public", "private"):
+        visibility = "private"
+
+    if not title:
+        for item in (ledger.get("tracks") or {}).values():
+            dest = (item.get("destinations") or {}).get(cid)
+            if dest and dest.get("title"):
+                title = str(dest["title"])
+                break
+    title = title or f"Восстановленный плейлист ({cid})"
+
+    # Gather every track that belonged to this playlist from state.json, ordered by saved position.
+    ledger_tracks = ledger.get("tracks") or {}
+    ordered_rows: list[tuple[int, str, dict]] = []
+    for tid, rec in (state.get("tracks") or {}).items():
+        members = rec.get("memberships") or {}
+        if cid not in members:
+            members = rec.get("historical_memberships") or {}
+        if cid not in members:
+            continue
+        pos_list = members[cid].get("positions") or []
+        pos = min(pos_list) if pos_list else 10**9
+        ordered_rows.append((pos, str(tid), rec))
+    ordered_rows.sort(key=lambda row: (row[0], row[1]))
+
+    if not ordered_rows:
+        raise ApiError(f"В снимке state.json не найдено треков для плейлиста {cid}.")
+
+    # Resolve best playable track reference for each saved position.
+    cached_albums: dict[str, str] = {}
+    for pair in (col.get("cached_refs") or []):
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[0] and pair[1]:
+            cached_albums[base_id(pair[0])] = str(pair[1])
+
+    refs_to_add: list[dict] = []
+    skipped_unavailable = 0
+    for _, tid, rec in ordered_rows:
+        led = ledger_tracks.get(tid) or {}
+        if rec.get("status") == "present":
+            refs_to_add.append(_track_ref(tid, cached_albums.get(base_id(tid), "")))
+        elif led.get("copy_track_id"):
+            refs_to_add.append(_track_ref(led["copy_track_id"], led.get("copy_album_id", "")))
+        else:
+            skipped_unavailable += 1
+
+    if not refs_to_add:
+        raise ApiError(f"В плейлисте «{title}» нет доступных треков для восстановления.")
+
+    created = client.create_playlist(uid, title, visibility=visibility)
+    new_kind = str(created["kind"])
+    new_cid = f"{uid}:{new_kind}"
+    revision = created.get("revision", 1)
+
+    # Insert in batches of 100 to avoid oversized playlist change payloads.
+    inserted = 0
+    chunk_size = 100
+    for offset in range(0, len(refs_to_add), chunk_size):
+        chunk = refs_to_add[offset : offset + chunk_size]
+        updated_pl = client.change_playlist(uid, new_kind, revision, [
+            {"op": "insert", "at": inserted, "tracks": chunk},
+        ])
+        revision = updated_pl.get("revision", revision + 1)
+        inserted += len(chunk)
+
+    # Update matching playlist_deleted destinations in ledger.
+    for item in (ledger.get("tracks") or {}).values():
+        dest = (item.get("destinations") or {}).get(cid)
+        if dest and dest.get("status") == "playlist_deleted":
+            dest["recreated_playlist_id"] = new_cid
+            dest["recreated_at"] = now()
+            if item.get("copy_track_id"):
+                dest["status"] = "done"
+                dest["error"] = ""
+    save_ledger(output_dir, ledger)
+
+    notify(f"Плейлист «{title}» пересоздан ({new_cid}): добавлено треков {inserted}, пропущено недоступных {skipped_unavailable}.")
+    return {
+        "old_playlist_id": cid,
+        "new_playlist_id": new_cid,
+        "title": title,
+        "tracks_added": inserted,
+        "skipped_unavailable": skipped_unavailable,
+    }

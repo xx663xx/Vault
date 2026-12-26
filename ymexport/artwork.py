@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+import logging
 import urllib.parse
 import urllib.request
 from hashlib import sha256
@@ -13,6 +14,7 @@ from .matching import normalize, similarity, title_core
 from .sources import artist_match_score, split_artists_list
 from .transport import private_write
 
+logger = logging.getLogger("ymexport.artwork")
 MAX_COVER_BYTES = 5 * 1024 * 1024
 
 
@@ -75,7 +77,7 @@ def download_image(url: str, directory: Path, *, crop_square: bool = False) -> P
     for suffix in (".jpg", ".png"):
         if prefix.with_suffix(suffix).is_file():
             return prefix.with_suffix(suffix)
-    req = urllib.request.Request(url, headers={"User-Agent": "LocalMusicRestore/0.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Vault/0.2"})
     with _SAFE_OPENER.open(req, timeout=15) as resp:
         data = resp.read(MAX_COVER_BYTES + 1)
     if len(data) > MAX_COVER_BYTES:
@@ -122,7 +124,7 @@ def yandex_cover_from_album_search(client, album: str, artists: list[str]) -> st
 
 def _http_json(url: str) -> dict:
     _validate_public_https_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "LocalMusicRestore/0.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Vault/0.2"})
     with _SAFE_OPENER.open(req, timeout=12) as resp:
         return json.loads(resp.read(4 * 1024 * 1024))
 
@@ -228,17 +230,20 @@ def resolve_artwork(
     artists = split_artists_list(source.get("artists") or source.get("artist") or [])
     album = source.get("album", "")
 
-    # 1. Direct Yandex cover URI (from track metadata or live probe).
-    for uri, label in (
-        (yandex_cover_uri, "yandex_catalog"),
-        (yandex_cover_from_state(state or {}, album, artists), "yandex_state_album"),
-        (yandex_cover_from_album_search(client, album, artists), "yandex_album_search"),
-    ):
-        if uri and save_yandex_cover is not None:
-            try:
-                return save_yandex_cover(uri, covers_dir), label
-            except Exception:
-                pass
+    # 1. Direct Yandex cover URI (lazy lookup: avoid network album search if direct URI or state already matches).
+    yandex_sources = (
+        ("yandex_catalog", lambda: yandex_cover_uri),
+        ("yandex_state_album", lambda: yandex_cover_from_state(state or {}, album, artists)),
+        ("yandex_album_search", lambda: yandex_cover_from_album_search(client, album, artists)),
+    )
+    if save_yandex_cover is not None:
+        for label, getter in yandex_sources:
+            uri = getter()
+            if uri:
+                try:
+                    return save_yandex_cover(uri, covers_dir), label
+                except Exception as exc:
+                    logger.debug("Не удалось сохранить обложку (%s): %s", label, exc)
 
     # 2. Official release artwork from iTunes, then Deezer (skipped if external lookups are disabled).
     if allow_external:
@@ -247,14 +252,14 @@ def resolve_artwork(
             if art_url:
                 try:
                     return download_image(art_url, covers_dir, crop_square=False), label
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Не удалось скачать обложку (%s): %s", label, exc)
 
     # 3. Fallback to downloaded source thumbnail (square center-crop for 16:9 YouTube thumbnails).
     if fallback_thumbnail:
         try:
             return download_image(fallback_thumbnail, covers_dir, crop_square=fallback_is_youtube), "source_thumbnail"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Не удалось скачать превью источника: %s", exc)
 
     return None, ""

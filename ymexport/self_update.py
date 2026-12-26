@@ -1,7 +1,7 @@
 """Throttled automatic updater for yt-dlp and yt-dlp-ejs (monthly or on YouTube extractor failure)."""
 from __future__ import annotations
 
-import json
+import logging
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -10,16 +10,18 @@ from pathlib import Path
 from .archive import now
 from .paths import YTDLP_UPDATE_FILE
 from .platform_utils import hidden_subprocess_kwargs
+from .storage import read_json
 from .transport import dump_json
 
+logger = logging.getLogger("ymexport.self_update")
 STATE_FILE = YTDLP_UPDATE_FILE
 PACKAGES = ("yt-dlp", "yt-dlp-ejs")
 EXTRACTOR_BREAK_MARKERS = (
     "signature solving failed",
     "n challenge solving failed",
-    "requested format is not available",
     "unable to extract",
     "failed to extract",
+    "nsig extraction failed",
 )
 
 
@@ -29,11 +31,7 @@ def looks_like_extractor_breakage(error_message: str) -> bool:
 
 
 def _read_state(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError, OSError):
-        return {}
+    return read_json(path)
 
 
 def _due(last_iso: str | None, interval: timedelta, current: datetime) -> bool:
@@ -67,7 +65,7 @@ def maybe_update_ytdlp(
     state["last_reason"] = reason
     try:
         proc = runner(
-            [sys.executable, "-m", "pip", "install", "-U", "--quiet", *PACKAGES],
+            [sys.executable, "-m", "pip", "install", "-U", "--no-deps", "--quiet", *PACKAGES],
             capture_output=True,
             text=True,
             timeout=150,
@@ -79,13 +77,25 @@ def maybe_update_ytdlp(
         if ok:
             state["last_updated_at"] = now()
             state.pop("last_error", None)
-            notify(f"Обновлены пакеты {', '.join(PACKAGES)} ({reason}).")
+            loaded = "yt_dlp" in sys.modules
+            suffix = " Новая версия вступит в силу после перезапуска процесса." if loaded else ""
+            msg = f"Обновлены пакеты {', '.join(PACKAGES)} ({reason}).{suffix}"
+            logger.info(msg)
+            notify(msg)
         else:
             state["last_error"] = (proc.stderr or proc.stdout or "")[:300].strip()
+            logger.warning("Не удалось обновить yt-dlp: %s", state["last_error"])
     except (OSError, subprocess.SubprocessError) as exc:
         ok = False
         state["last_exit_code"] = 1
         state["last_error"] = str(exc)[:300]
+        logger.warning("Ошибка запуска pip для обновления yt-dlp: %s", exc)
 
     dump_json(state_path, state)
-    return {"updated": ok, "skipped": False, "reason": reason, "error": state.get("last_error", "")}
+    return {
+        "updated": ok,
+        "skipped": False,
+        "reason": reason,
+        "restart_required": bool(ok and "yt_dlp" in sys.modules),
+        "error": state.get("last_error", ""),
+    }

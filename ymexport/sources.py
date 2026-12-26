@@ -1,14 +1,19 @@
 """Exact-version track discovery across Yandex catalog, SoundCloud, and YouTube."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 from .exporter import artist_names, base_id, is_upload
 from .matching import VERSION_WORDS, normalize, remix_description, similarity, title_core
+
+logger = logging.getLogger("ymexport.sources")
 
 EXTRA_VERSION_WORDS = {
     **VERSION_WORDS,
@@ -445,11 +450,18 @@ def score_external_candidate(
     return best_match
 
 
-def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
-    from .paths import PROJECT_ROOT, YOUTUBE_COOKIES_FILE
-    from .platform_utils import IS_WINDOWS, find_executable
+@lru_cache(maxsize=16)
+def _cached_executable(name: str, project_root_str: str) -> str | None:
+    from .platform_utils import find_executable
+    return find_executable(name, project_root=Path(project_root_str))
 
-    project_root = PROJECT_ROOT
+
+def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
+    from .paths import CONFIG_FILE, PROJECT_ROOT, YOUTUBE_COOKIES_FILE
+    from .platform_utils import IS_WINDOWS
+    from .storage import read_json_cached
+
+    root_str = str(PROJECT_ROOT)
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -460,10 +472,10 @@ def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
         "concurrent_fragment_downloads": 4,
         "extractor_retries": 4,
     }
-    node_exe = find_executable("node", project_root=project_root)
+    node_exe = _cached_executable("node", root_str)
     if node_exe:
         opts["js_runtimes"] = {"node": {"path": node_exe}}
-    ffmpeg_exe = find_executable("ffmpeg", project_root=project_root)
+    ffmpeg_exe = _cached_executable("ffmpeg", root_str)
     if ffmpeg_exe:
         opts["ffmpeg_location"] = str(Path(ffmpeg_exe).parent)
     if use_cookies:
@@ -471,13 +483,12 @@ def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
             opts["cookiefile"] = str(YOUTUBE_COOKIES_FILE)
         else:
             try:
-                from .pipeline import load_restore_config
-                browser = str(load_restore_config().get("youtube_cookies_browser") or "").strip().lower()
+                browser = str(read_json_cached(CONFIG_FILE).get("youtube_cookies_browser") or "").strip().lower()
                 # Safari does not exist on Windows; ignore safely when config is copied across OSes.
                 if browser and not (IS_WINDOWS and browser == "safari"):
                     opts["cookiesfrombrowser"] = (browser,)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Не удалось прочитать настройку cookies YouTube: %s", exc)
     return opts
 
 
@@ -585,14 +596,24 @@ def search_external_candidates(
     net_errors: list[str] = []
 
     for q_idx, query in enumerate(queries[:4]):
-        # Search SoundCloud, YouTube, and (on first query) targeted YouTube Music Topic query.
-        search_specs = [
+        # Search SoundCloud, YouTube, YouTube Topic, and Bandcamp in parallel per query round.
+        tasks: list[tuple[str, str]] = [
             ("soundcloud", f"scsearch{max_per_source}:{query}"),
             ("youtube", f"ytsearch{max_per_source}:{query}"),
         ]
         if q_idx == 0:
-            search_specs.append(("youtube", f"ytsearch4:{query} topic"))
-        for platform, target in search_specs:
+            tasks.append(("youtube", f"ytsearch4:{query} topic"))
+            if include_bandcamp:
+                tasks.append(("bandcamp", query))
+
+        def _run_search(spec: tuple[str, str]) -> tuple[str, list[dict], str]:
+            platform, target = spec
+            if platform == "bandcamp":
+                try:
+                    return platform, search_bandcamp_tracks(target, max_results=3), ""
+                except Exception as exc:
+                    msg = str(exc)
+                    return platform, [], (f"{platform}: {msg}" if is_transient_network_error(msg) else "")
             try:
                 info = _ydl_extract_with_retry(
                     target,
@@ -600,34 +621,25 @@ def search_external_candidates(
                     download=False,
                     attempts=4,
                 )
+                entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)] if isinstance(info, dict) else []
+                return platform, entries, ""
             except Exception as exc:
                 msg = str(exc)
-                if is_transient_network_error(msg):
-                    net_errors.append(f"{platform}: {msg}")
-                continue
-            for entry in (info.get("entries") or []) if isinstance(info, dict) else []:
-                if not isinstance(entry, dict):
-                    continue
+                return platform, [], (f"{platform}: {msg}" if is_transient_network_error(msg) else "")
+
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+            round_results = list(pool.map(_run_search, tasks))
+
+        for platform, entries, err in round_results:
+            if err:
+                net_errors.append(err)
+            for entry in entries:
                 url = entry.get("webpage_url") or entry.get("url") or ""
                 key = f"{platform}:{entry.get('id') or url}"
                 if not url:
                     continue
                 raw_entries.setdefault(key, (platform, entry))
                 scored = score_external_candidate(source, entry, platform, allow_unmixed_fallback=False)
-                if scored:
-                    old = ranked_exact.get(key)
-                    if old is None or scored["score"] > old["score"]:
-                        ranked_exact[key] = scored
-
-        # Also check free Bandcamp on first query (especially strong for indie/electronic/underground releases).
-        if include_bandcamp and q_idx == 0:
-            for bc_entry in search_bandcamp_tracks(query, max_results=3):
-                url = bc_entry.get("webpage_url") or bc_entry.get("url") or ""
-                key = f"bandcamp:{bc_entry.get('id') or url}"
-                if not url:
-                    continue
-                raw_entries.setdefault(key, ("bandcamp", bc_entry))
-                scored = score_external_candidate(source, bc_entry, "bandcamp", allow_unmixed_fallback=False)
                 if scored:
                     old = ranked_exact.get(key)
                     if old is None or scored["score"] > old["score"]:
