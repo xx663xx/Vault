@@ -1,0 +1,99 @@
+﻿#Requires -Version 5.1
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$WindowsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptsDir = Split-Path -Parent $WindowsDir
+$ProjectDir = Split-Path -Parent $ScriptsDir
+$TaskName = "YandexMusicVault"
+
+function Find-PythonW {
+    $venvPyW = Join-Path $ProjectDir ".venv\Scripts\pythonw.exe"
+    if (Test-Path $venvPyW) { return $venvPyW }
+    $cmdPyW = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+    if ($cmdPyW -and (Test-Path $cmdPyW.Source)) { return $cmdPyW.Source }
+    $cmdPy = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($cmdPy) {
+        $sibling = Join-Path (Split-Path -Parent $cmdPy.Source) "pythonw.exe"
+        if (Test-Path $sibling) { return $sibling }
+    }
+    $pyLauncher = Get-Command pyw.exe -ErrorAction SilentlyContinue
+    if ($pyLauncher -and (Test-Path $pyLauncher.Source)) { return $pyLauncher.Source }
+    $localPy = Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\Python\Python3*\pythonw.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($localPy) { return $localPy.FullName }
+    throw "Не найден pythonw.exe. Установи Python 3.11+ с python.org (с галочкой Add Python to PATH)."
+}
+
+$PythonW = Find-PythonW
+$Python = Join-Path (Split-Path -Parent $PythonW) "python.exe"
+if (-not (Test-Path $Python)) {
+    $pySibling = Join-Path (Split-Path -Parent $PythonW) "py.exe"
+    if (Test-Path $pySibling) { $Python = $pySibling }
+}
+Write-Host "Найден Python (без окон): $PythonW"
+
+$Hour = 18
+$Minute = 0
+$ConfigPath = Join-Path $ProjectDir "data\monitoring\restore-config.json"
+if (Test-Path $ConfigPath) {
+    try {
+        $cfg = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+        if ($null -ne $cfg.schedule_hour) { $Hour = [int]$cfg.schedule_hour }
+        if ($null -ne $cfg.schedule_minute) { $Minute = [int]$cfg.schedule_minute }
+    } catch {}
+}
+
+if (Test-Path $Python) {
+    & $Python -c "import yt_dlp, numpy, scipy, PIL" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Не все Python-зависимости установлены. Выполни в корне проекта:"
+        Write-Host "  pip install -r requirements.txt" -ForegroundColor Yellow
+    }
+}
+$ff = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+if (-not $ff -and -not (Test-Path (Join-Path $ProjectDir "bin\ffmpeg.exe"))) {
+    Write-Warning "Не найден ffmpeg.exe. Установи его командой: winget install Gyan.FFmpeg (или положи в папку bin)."
+}
+
+$Action = New-ScheduledTaskAction `
+    -Execute $PythonW `
+    -Argument "-X utf8 -u -m ymexport.scheduler" `
+    -WorkingDirectory $ProjectDir
+
+$AtTime = (Get-Date -Hour $Hour -Minute $Minute -Second 0)
+$DailyTrigger = New-ScheduledTaskTrigger -Daily -At $AtTime
+$DailyTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At $AtTime -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Hours 23)).Repetition
+
+$LogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$LogonTrigger.Delay = "PT2M"
+
+$Settings = New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 35) `
+    -Hidden
+
+$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+
+if (Get-ScheduledTask -TaskName "YandexMusicAutoRestore" -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName "YandexMusicAutoRestore" -Confirm:$false
+}
+
+Register-ScheduledTask `
+    -TaskName $TaskName `
+    -Action $Action `
+    -Trigger @($DailyTrigger, $LogonTrigger) `
+    -Settings $Settings `
+    -Principal $Principal `
+    -Description "Тихий ежедневный мониторинг и восстановление треков Яндекс Музыки (без окон и трея)." `
+    -Force | Out-Null
+
+$TimeStr = "{0:D2}:{1:D2}" -f $Hour, $Minute
+Write-Host ""
+Write-Host "Готово! Задача '$TaskName' зарегистрирована в Планировщике заданий Windows." -ForegroundColor Green
+Write-Host "Расписание: ежедневно в $TimeStr + автоподхват через 2 минуты после входа в Windows."
+Write-Host "Чтобы включить автоматическую запись восстановленных треков в реальные плейлисты, запусти:"
+Write-Host "  scripts\windows\enable-auto-restore.cmd" -ForegroundColor Yellow

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yandex-music-vault"
+version = "0.2.0"
+description = "Local Yandex Music library monitor, exporter, and automatic missing-track restorer"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp>=2026.1.1",
+    "yt-dlp-ejs>=0.9.0",
+    "curl_cffi>=0.10.0",
+    "numpy>=2.0.0",
+    "scipy>=1.13.0",
+    "pillow>=10.0.0",
+    "tzdata>=2024.1",
+]
+
+[project.scripts]
+ym-vault = "ymexport.__main__:main"
+ymexport = "ymexport.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["ymexport*"]
+
+[tool.setuptools.package-data]
+ymexport = ["report_style.css"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

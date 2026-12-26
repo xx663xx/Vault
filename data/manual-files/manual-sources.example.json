@@ -1,0 +1,9 @@
+{
+  "_comment": "Скопируй этот файл в manual-sources.json и укажи ID пропавшего трека и ссылку на него (SoundCloud, YouTube, Bandcamp и др.).",
+  "_example_simple": "https://soundcloud.com/artist/track-name",
+  "_example_advanced": {
+    "url": "https://www.youtube.com/watch?v=example",
+    "cover_url": "https://example.com/cover.jpg",
+    "skip_quality_check": false
+  }
+}

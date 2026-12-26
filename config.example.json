@@ -1,0 +1,14 @@
+{
+  "auto_restore_real_playlists": false,
+  "timezone": "",
+  "schedule_hour": 18,
+  "schedule_minute": 0,
+  "retry_not_found_days": 3,
+  "cleanup_after_restore": true,
+  "youtube_cookies_browser": "",
+  "auto_update_ytdlp": true,
+  "ytdlp_auto_update_days": 30,
+  "upgrade_ugc_to_yandex_catalog": true,
+  "telegram_enabled": false,
+  "telegram_chat_id": ""
+}

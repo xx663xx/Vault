@@ -1,0 +1,32 @@
+# Personal secrets, OAuth tokens, Telegram credentials, and browser cookies
+.local/
+
+# Personal runtime monitoring state, config, logs, and restore queue
+data/monitoring/
+data/restore-queue/
+data/manual-files/*
+!data/manual-files/manual-sources.example.json
+
+# Generated personal HTML reports and legacy export/transfer folders
+reports/
+exports/
+transfers/
+bin/
+
+# Python & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.part
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
