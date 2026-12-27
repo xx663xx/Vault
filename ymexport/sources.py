@@ -533,7 +533,11 @@ def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
 
 def _is_cookie_load_error(message: str) -> bool:
     low = str(message or "").lower()
-    return ("could not find" in low and "cookies" in low) or "operation not permitted" in low
+    if "operation not permitted" in low:
+        return True
+    if ("could not find" in low or "could not copy" in low or "failed to decrypt" in low) and "cookie" in low:
+        return True
+    return "dpapi" in low and ("decrypt" in low or "cookie" in low)
 
 
 def _ydl_extract_with_retry(url_or_query: str, extra_opts: dict, *, download: bool = False,

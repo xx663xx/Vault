@@ -702,6 +702,17 @@ class PipelineRecoveryTests(unittest.TestCase):
                 opts_win = _yt_dlp_base_opts(use_cookies=True)
                 self.assertNotIn("cookiesfrombrowser", opts_win)
 
+    def test_cookie_load_error_recognizes_windows_chrome_lock_and_dpapi(self):
+        from ymexport.sources import _is_cookie_load_error
+
+        self.assertTrue(_is_cookie_load_error(
+            "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271"
+        ))
+        self.assertTrue(_is_cookie_load_error("ERROR: Failed to decrypt with DPAPI"))
+        self.assertTrue(_is_cookie_load_error("Could not find firefox cookies database"))
+        self.assertTrue(_is_cookie_load_error("Operation not permitted"))
+        self.assertFalse(_is_cookie_load_error("Sign in to confirm you're not a bot"))
+
 
 if __name__ == "__main__":
     unittest.main()
