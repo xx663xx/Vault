@@ -186,7 +186,10 @@ def _gray_tracks_menu() -> None:
     if choice.lower() == "all":
         confirm = input("Восстановить все ранее пропавшие треки в реальные плейлисты? [д/Н]: ").strip().lower()
         if confirm in ("д", "да", "y", "yes"):
-            restore_main(["--apply", "--include-existing-unavailable", "--force-retry"])
+            try:
+                restore_main(["--apply", "--include-existing-unavailable", "--force-retry"])
+            except SystemExit:
+                pass
         return
     tid = choice
     if choice.isdigit() and 1 <= int(choice) <= min(20, len(items)):
@@ -195,7 +198,10 @@ def _gray_tracks_menu() -> None:
     if link.startswith(("http://", "https://")):
         save_manual_source(tid, link, library_dir=MANUAL_FILES_DIR)
         print("Ссылка сохранена в data/manual-files/manual-sources.json.")
-    restore_main(["--apply", "--force-retry", "--track-id", tid])
+    try:
+        restore_main(["--apply", "--force-retry", "--track-id", tid])
+    except SystemExit:
+        pass
 
 
 def _scheduler_menu() -> None:

@@ -217,11 +217,13 @@ def analyze_audio_quality(
             low_native_bitrate = native_bitrate_kbps <= 64
         elif any(c in codec_low for c in ("aac", "vorbis")):
             low_native_bitrate = native_bitrate_kbps <= 80
-        elif codec_low not in ("flac", "alac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "wavpack"):
+        elif not (codec_low.startswith("pcm_") or codec_low in ("flac", "alac", "wavpack")):
             low_native_bitrate = native_bitrate_kbps <= 96
 
     reject_reasons = []
     soft_warnings = []
+    if rms < 1e-4:
+        reject_reasons.append("пустой или беззвучный аудиопоток")
     if brickwall_hz is not None and brickwall_hz < 13000.0:
         reject_reasons.append(f"резкий кодековый обрыв высоких частот ({round(brickwall_hz / 1000.0, 1)} кГц)")
     if artifact_index >= 0.55:

@@ -149,7 +149,7 @@ def execute(project=PROJECT_ROOT, force=False, clock=None, runner=subprocess.run
             latest = read_json(output / 'last-run.json')
             final_status = {
                 **status,
-                'decision': 'success' if result == 0 else 'failed',
+                'decision': 'success' if result == 0 else ('skipped_busy' if result == 42 else 'failed'),
                 'finished_at': finished.isoformat(),
                 'exit_code': result,
                 'last_success': latest.get('updated_at'),

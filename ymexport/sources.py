@@ -521,7 +521,8 @@ def _yt_dlp_base_opts(*, use_cookies: bool = False) -> dict:
             opts["cookiefile"] = str(YOUTUBE_COOKIES_FILE)
         else:
             try:
-                browser = str(read_json_cached(CONFIG_FILE).get("youtube_cookies_browser") or "").strip().lower()
+                from .pipeline import load_restore_config
+                browser = str(load_restore_config(CONFIG_FILE).get("youtube_cookies_browser") or "").strip().lower()
                 # Safari does not exist on Windows; ignore safely when config is copied across OSes.
                 if browser and not (IS_WINDOWS and browser == "safari"):
                     opts["cookiesfrombrowser"] = (browser,)
@@ -733,6 +734,88 @@ def search_external_candidates(
     return []
 
 
+def find_relaxed_external_candidates(source: dict, *, max_results: int = 3) -> list[dict]:
+    """Return top relaxed SoundCloud/YouTube candidates for manual user selection when strict matching failed."""
+    queries = build_search_queries(source)
+    if not queries:
+        return []
+    orig_album = str(source.get("album") or "")
+    stitle = clean_title_core(source.get("title", ""), source.get("version", ""), album=orig_album)
+    src_artists = split_artists_list(source.get("artists") or source.get("artist") or [])
+    orig_dur_ms = source.get("duration_ms") or 0
+    orig_dur_s = orig_dur_ms / 1000.0 if isinstance(orig_dur_ms, (int, float)) and orig_dur_ms > 0 else 0.0
+
+    tasks: list[tuple[str, str]] = [
+        ("soundcloud", f"scsearch5:{queries[0]}"),
+        ("youtube", f"ytsearch5:{queries[0]}"),
+    ]
+    if len(queries) > 1:
+        tasks.append(("youtube", f"ytsearch4:{queries[1]}"))
+
+    def _fetch(spec: tuple[str, str]) -> tuple[str, list[dict]]:
+        platform, target = spec
+        try:
+            info = _ydl_extract_with_retry(
+                target, {"extract_flat": True, "skip_download": True}, download=False, attempts=2,
+            )
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)] if isinstance(info, dict) else []
+            return platform, entries
+        except Exception:
+            return platform, []
+
+    with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
+        results = list(pool.map(_fetch, tasks))
+
+    ranked: dict[str, dict] = {}
+    for platform, entries in results:
+        for entry in entries:
+            url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+            if not url or not url.startswith(("https://", "http://")):
+                continue
+            if entry.get("is_live"):
+                continue
+            cand_dur = entry.get("duration")
+            if not isinstance(cand_dur, (int, float)) or not (25.0 <= cand_dur <= 1200.0):
+                continue
+            raw_title = str(entry.get("title") or "").strip()
+            if not raw_title:
+                continue
+            uploader_raw = str(entry.get("uploader") or entry.get("channel") or entry.get("artist") or "").strip()
+            uploader_clean, is_topic = clean_uploader(uploader_raw)
+            cleaned = clean_external_title(raw_title, album=orig_album)
+            parts = SEP_RE.split(cleaned, maxsplit=1)
+            t_candidates = [cleaned] + (parts if len(parts) == 2 else [])
+            t_score = max((similarity(stitle, clean_title_core(tc, album=orig_album)) for tc in t_candidates), default=0.0)
+            a_score = artist_match_score(
+                src_artists,
+                split_artists_list(uploader_clean) + (split_artists_list(parts[0]) if len(parts) == 2 else []),
+                fallback_text=f"{raw_title} {uploader_clean}",
+            ) if src_artists else 0.7
+            if t_score < 0.55 and a_score < 0.70:
+                continue
+            if orig_dur_s > 0:
+                diff = abs(cand_dur - orig_dur_s)
+                dur_score = max(0.0, 1.0 - diff / max(30.0, orig_dur_s * 0.25))
+            else:
+                dur_score = 0.7 if cand_dur >= 90.0 else 0.3
+            bonus = 0.06 if (platform == "youtube" and is_topic) else (0.04 if platform == "soundcloud" else 0.0)
+            score = round(0.48 * t_score + 0.34 * a_score + 0.18 * dur_score + bonus, 4)
+            key = f"{platform}:{entry.get('id') or url}"
+            old = ranked.get(key)
+            if old is None or score > old["score"]:
+                ranked[key] = {
+                    "platform": platform,
+                    "url": url,
+                    "title": raw_title,
+                    "uploader": uploader_raw,
+                    "duration_s": round(float(cand_dur), 1),
+                    "score": score,
+                }
+
+    ordered = sorted(ranked.values(), key=lambda c: c["score"], reverse=True)
+    return ordered[:max(1, int(max_results))]
+
+
 def download_external_audio(candidate: dict, download_dir: Path, expected_duration_ms: float, probe_fn) -> tuple[Path, dict]:
     """Download audio with yt-dlp (with SSL/network retries) and verify real decoded duration via ffprobe."""
     download_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -769,7 +852,10 @@ def download_external_audio(candidate: dict, download_dir: Path, expected_durati
     if not isinstance(info, dict):
         raise ValueError("Не удалось получить данные загрузки от yt-dlp.")
 
-    files = sorted(p for p in download_dir.glob("source.*") if p.is_file() and not p.name.endswith(".part"))
+    files = sorted(
+        p for p in download_dir.glob("source.*")
+        if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp"))
+    )
     if not files:
         raise ValueError("Аудиофайл не сохранился после загрузки.")
     audio_path = files[0]

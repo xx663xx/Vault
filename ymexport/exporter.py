@@ -355,17 +355,22 @@ class Exporter:
         if self.fast_monitor and self.known_tracks:
             for e in self.entries:
                 tid = base_id(e["track_id"])
-                if not tid or e["source_unavailable"]:
+                if not tid or e["source_unavailable"] or tid in skip_ugc_ids:
                     continue
                 known = self.known_tracks.get(tid)
                 kmeta = (known or {}).get("metadata") or {}
                 if known and known.get("status") == "present" and kmeta.get("is_upload") and (kmeta.get("title") or kmeta.get("filename")):
                     skip_ugc_ids.add(tid)
+                    has_album_info = bool(kmeta.get("album") or kmeta.get("album_cover_uri") or kmeta.get("year"))
                     self.add_candidates(tid, "known_ugc_cache", {
                         "id": tid,
                         "title": kmeta.get("title", ""),
                         "artists": [{"name": a} for a in (kmeta.get("artists") or [])],
-                        "albums": [{"title": kmeta.get("album", ""), "coverUri": kmeta.get("album_cover_uri", "")}] if kmeta.get("album") else [],
+                        "albums": [{
+                            "title": kmeta.get("album", ""),
+                            "year": kmeta.get("year", ""),
+                            "coverUri": kmeta.get("album_cover_uri", ""),
+                        }] if has_album_info else [],
                         "durationMs": kmeta.get("duration_ms"),
                         "version": kmeta.get("version", ""),
                         "isrc": kmeta.get("isrc", ""),
@@ -521,8 +526,15 @@ class Exporter:
                 cid = collection["id"]
                 final = self.read("playlist:" + cid + ":end", "/users/" + segment(collection["owner_uid"]) + "/playlists/" + segment(collection["kind"]), fresh=True)
                 original = [e["source_ref"] for e in self.entries if e["collection_id"] == cid]
-                if (not isinstance(final, dict) or not isinstance(final.get("tracks"), list)
-                        or refs_signature(original) != refs_signature(final["tracks"])
+                if not isinstance(final, dict) or not isinstance(final.get("tracks"), list):
+                    self.issue("source_changed", cid, "Плейлист изменился или итоговая сверка не выполнена.", True)
+                    continue
+                refs_match = (
+                    [track_identity(r) for r in original] == [track_identity(r) for r in final["tracks"]]
+                    if cid in reused_playlists
+                    else refs_signature(original) == refs_signature(final["tracks"])
+                )
+                if (not refs_match
                         or collection.get("revision") != final.get("revision")
                         or collection.get("declared_count") != final.get("trackCount")):
                     self.issue("source_changed", cid, "Плейлист изменился или итоговая сверка не выполнена.", True)

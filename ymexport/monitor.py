@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gzip
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .archive import MemorySnapshot, now
@@ -26,7 +28,7 @@ from .transport import ApiError, Yandex, dump_json, private_write, segment
 
 logger = logging.getLogger("ymexport.monitor")
 PROJECT = PROJECT_ROOT
-FIELDS = ('title', 'artists', 'album', 'version', 'filename', 'duration_ms', 'isrc',
+FIELDS = ('title', 'artists', 'album', 'album_id', 'version', 'filename', 'duration_ms', 'isrc',
           'album_cover_uri', 'is_upload', 'upload_owner_uids', 'metadata_status')
 
 
@@ -80,7 +82,40 @@ def merge_library(state, library, api):
         raise ApiError('Аккаунт отличается от аккаунта каталога.')
     result = copy.deepcopy(state) if state else {
         'schema': 1, 'account_uid': library['account_uid'], 'tracks': {}, 'events': []}
+    result.setdefault('deleted_collections', {})
     timestamp = library['finished_at']
+    account_uid = str(library['account_uid'])
+    prev_collections = {
+        str(c['id']): c
+        for c in (state or {}).get('collections', [])
+        if isinstance(c, dict) and c.get('id')
+    }
+    curr_col_ids = {str(c['id']) for c in library['collections'] if isinstance(c, dict) and c.get('id')}
+    for cid in list(result['deleted_collections'].keys()):
+        if cid in curr_col_ids:
+            result['deleted_collections'].pop(cid, None)
+    for cid, prev_col in prev_collections.items():
+        if cid in curr_col_ids:
+            continue
+        if prev_col.get('type') != 'playlist' or prev_col.get('read_failed'):
+            continue
+        if str(prev_col.get('owner_uid') or '') != account_uid:
+            continue
+        title = str(prev_col.get('title') or cid)
+        if title == 'Восстановление (временный)':
+            continue
+        count = int(prev_col.get('source_count') or prev_col.get('declared_count') or 0)
+        if count <= 0:
+            continue
+        result['deleted_collections'][cid] = {
+            'id': cid,
+            'title': title,
+            'owner_uid': account_uid,
+            'visibility': str(prev_col.get('visibility') or 'private'),
+            'deleted_at': timestamp,
+            'cached_refs': list(prev_col.get('cached_refs') or []),
+            'track_count': count,
+        }
     uncertain = {i['context'] for i in blocking}
     collections = {c['id']: c for c in library['collections']}
     current = {}
@@ -182,6 +217,60 @@ def merge_library(state, library, api):
     return result
 
 
+def backup_state_file(state_path: Path, *, keep: int = 5) -> Path | None:
+    """Save a compressed rolling backup of state.json before overwriting it, keeping the newest `keep` snapshots."""
+    path = Path(state_path)
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        if not raw:
+            return None
+        parsed = json.loads(raw.decode('utf-8'))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get('tracks'), dict):
+            return None
+    except (OSError, ValueError):
+        return None
+
+    backups_dir = path.parent / 'state-backups'
+    backups_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
+    target = backups_dir / f'state-{stamp}.json.gz'
+    try:
+        compressed = gzip.compress(raw, compresslevel=6)
+        private_write(target, compressed)
+    except OSError as exc:
+        logger.warning('Не удалось создать резервную копию state.json: %s', exc)
+        return None
+
+    keep = max(1, int(keep))
+    existing = sorted(backups_dir.glob('state-*.json.gz'), key=lambda p: p.name, reverse=True)
+    for stale in existing[keep:]:
+        stale.unlink(missing_ok=True)
+    return target
+
+
+def load_state_with_fallback(state_path: Path) -> dict | None:
+    """Read state.json; if corrupted on disk, fall back to the newest valid gzipped backup."""
+    path = Path(state_path)
+    if path.is_file():
+        data = read_json(path)
+        if data and isinstance(data.get('tracks'), dict):
+            return data
+        backups_dir = path.parent / 'state-backups'
+        if backups_dir.is_dir():
+            for bak in sorted(backups_dir.glob('state-*.json.gz'), key=lambda p: p.name, reverse=True):
+                try:
+                    raw = gzip.decompress(bak.read_bytes())
+                    parsed = json.loads(raw.decode('utf-8'))
+                    if isinstance(parsed, dict) and isinstance(parsed.get('tracks'), dict):
+                        logger.warning('state.json поврежден; восстановлено состояние из резервной копии %s.', bak.name)
+                        return parsed
+                except (OSError, ValueError):
+                    continue
+    return None
+
+
 def render(state, problems=False, restore_ledger=None, scheduler_status=None):
     from .reports import render as render_report
     return render_report(state, problems, restore_ledger=restore_ledger, scheduler_status=scheduler_status)
@@ -205,7 +294,7 @@ def run(api, output, notify=print, reports=None, *, progress_cb=None):
 
     with locked(output):
         state_path = output / 'state.json'
-        state = read_json(state_path) if state_path.exists() else None
+        state = load_state_with_fallback(state_path) if state_path.exists() else None
         library = Exporter(
             api,
             MemorySnapshot(api.token),
@@ -240,6 +329,7 @@ def run(api, output, notify=print, reports=None, *, progress_cb=None):
                           scheduler_status=existing_sched if problems else None))
             for name, problems in [(CATALOG_REPORT_NAME, False), (MISSING_REPORT_NAME, True)]
         ]
+        backup_state_file(state_path, keep=5)
         dump_json(state_path, next_state, compact=True)
         invalidate_json_cache(state_path)
         for name, page in pages:
@@ -357,6 +447,18 @@ def main(argv=None, *, progress_cb=None):
                 lr['pipeline_ok'] = False
                 lr['pipeline_error'] = str(exc)[:300]
                 dump_json(last_run_path, lr)
+            if isinstance(exc, ApiError) and exc.status == 401:
+                try:
+                    from .telegram_notify import notify_critical_error
+                    notify_critical_error(
+                        'token_expired',
+                        'Нужно заново войти в аккаунт Яндекс Музыки, потому что старый токен перестал работать.\n'
+                        'Открой Vault.command / Vault.cmd (пункт «Войти в Яндекс Музыку») '
+                        'или выполни в терминале: python3 -m ymexport login',
+                    )
+                except Exception as notify_exc:
+                    logger.warning('Не удалось отправить уведомление об истекшем токене: %s', notify_exc)
+                return 41
             return 2
     return 0
 

@@ -46,11 +46,11 @@ def file_lock(lock_path: Path):
     try:
         if IS_WINDOWS:
             import msvcrt
-            # Ensure file has at least 1 byte to lock on Windows.
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
-            os.lseek(fd, 0, os.SEEK_SET)
             try:
+                # Ensure file has at least 1 byte to lock on Windows; write inside try so contention raises BlockingIOError.
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 locked_ok = True
             except OSError:

@@ -131,7 +131,7 @@ class Http:
                 if exc.code not in (429, 500, 502, 503, 504) or attempt == 4:
                     messages = {401: "Токен не принят. Выполни вход заново.", 403: "Доступ запрещен сервисом.", 404: "Запись не найдена сервисом."}
                     raise ApiError(messages.get(exc.code, f"Ошибка сервера HTTP {exc.code}."), exc.code) from None
-                wait = exc.headers.get("Retry-After", "")
+                wait = ((exc.headers.get("Retry-After") if exc.headers else "") or "").strip()
                 self.sleep(min(60, max(1, float(wait))) if wait.isdigit() else 2 ** attempt)
             except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError, http.client.HTTPException):
                 if attempt == 4:

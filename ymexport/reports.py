@@ -17,7 +17,10 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
     def date(value, with_time=True):
         if not value:
             return '–'
-        return datetime.fromisoformat(value).astimezone(tz).strftime('%d.%m.%Y %H:%M' if with_time else '%d.%m.%Y')
+        try:
+            return datetime.fromisoformat(value).astimezone(tz).strftime('%d.%m.%Y %H:%M' if with_time else '%d.%m.%Y')
+        except (ValueError, TypeError):
+            return str(value)
     def members(values, dest_map=None):
         if not values and not dest_map:
             return '<span class="muted">–</span>'
@@ -105,13 +108,14 @@ def render(state, problems=False, restore_ledger=None, scheduler_status=None, *,
         if rest:
             if rest.get('status') == 'restored':
                 restored_count += 1
-            elif record['status'] == 'unavailable':
+            elif record['status'] == 'unavailable' and rest.get('status') != 'ignored':
                 queued_count += 1
         elif problems and record['status'] == 'unavailable':
             queued_count += 1
         title = meta.get('title') or meta.get('filename') or 'Название неизвестно'
-        if meta.get('version'):
-            title += ' (' + meta['version'] + ')'
+        version = str(meta.get('version') or '').strip()
+        if version and not title.casefold().endswith(f'({version.casefold()})'):
+            title += ' (' + version + ')'
         artists = ', '.join(meta.get('artists', [])) or 'Не указан'
         positions = ', '.join(map(str, record['memberships'].get('likes', {}).get('positions', []))) or '–'
         info = [('Альбом', meta.get('album')), ('Имя файла', meta.get('filename')),

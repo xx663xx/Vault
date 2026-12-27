@@ -29,6 +29,7 @@ from .storage import (
     blocking_file_lock,
     invalidate_json_cache,
     read_json,
+    read_json_cached,
     update_json_locked,
 )
 from .transport import ApiError, dump_json
@@ -113,7 +114,7 @@ def remove_manual_source(track_id: str, library_dir: Path) -> bool:
 
 
 def load_restore_config(path: Path = CONFIG_PATH) -> dict:
-    data = read_json(path)
+    data = read_json_cached(path)
     if data:
         return {**DEFAULT_CONFIG, **data}
     return dict(DEFAULT_CONFIG)
@@ -134,8 +135,11 @@ def load_ledger(output_dir: Path, account_uid: str) -> dict:
     ledger_path = Path(output_dir) / "restore-state.json"
     if ledger_path.is_file():
         data = json.loads(ledger_path.read_text(encoding="utf-8"))
-        if str(data.get("account_uid")) != str(account_uid):
+        stored_uid = str(data.get("account_uid") or "")
+        if stored_uid and str(account_uid) and stored_uid != str(account_uid):
             raise ApiError("Журнал восстановления принадлежит другому аккаунту.")
+        if not stored_uid and account_uid:
+            data["account_uid"] = str(account_uid)
         data.setdefault("tracks", {})
         data.setdefault("test_runs", {})
         return data
@@ -394,14 +398,20 @@ def acquire_copy_source(
     # Reuse already prepared MP3 only if valid, matches tags, AND passes spectral quality check.
     manual_sources = load_manual_sources(library_dir)
     manual_entry = manual_sources.get(base_id(track_id))
+    manual_cover_sig = _manual_cover_signature(manual_entry, library_dir)
     mp3_name = re.sub(r"[^A-Za-z0-9_-]", "_", track_id) + ".mp3"
     mp3_path = output_dir / mp3_name
     dur_ms = tags.get("duration_ms") or 0
     tol_ms = max(3500, int(dur_ms * 0.02)) if dur_ms else 4000
+    cover_changed = bool(manual_cover_sig) and entry.get("manual_cover_sig", "") != manual_cover_sig
     can_reuse_cache = (
-        not manual_entry
-        or (manual_entry.get("url") and entry.get("source_origin") == "manual_url" and entry.get("source_url") == manual_entry["url"])
-        or (manual_entry.get("file") and entry.get("source_origin") == "manual_file" and entry.get("source_url") == manual_entry["file"])
+        not cover_changed
+        and (
+            not manual_entry
+            or (not manual_entry.get("url") and not manual_entry.get("file"))
+            or (manual_entry.get("url") and entry.get("source_origin") == "manual_url" and entry.get("source_url") == manual_entry["url"])
+            or (manual_entry.get("file") and entry.get("source_origin") == "manual_file" and entry.get("source_url") == manual_entry["file"])
+        )
     )
     if mp3_path.is_file() and can_reuse_cache:
         try:
@@ -483,10 +493,11 @@ def acquire_copy_source(
             q = analyze_audio_quality(manual_file)
             entry["audio_quality"] = q
             if not manual_entry["skip_quality_check"] and not q.get("acceptable", True):
+                preview_path = _save_preview_audio(manual_file, output_dir, track_id)
                 reasons = ", ".join(q.get("reject_reasons") or []) or "низкое качество звука"
                 entry.update(
                     status="low_audio_quality",
-                    preview_file=str(manual_file),
+                    preview_file=str(preview_path) if preview_path else str(manual_file),
                     preview_source_file=str(manual_file),
                     last_error=f"Файл не прошел проверку качества ({q['quality_score']}/100, {reasons}).",
                 )
@@ -559,6 +570,26 @@ def acquire_copy_source(
         entry["match_mode"] = match_mode
         entry["match_score"] = 1.0
         entry["match_delta_s"] = round(abs(dl_meta["actual_duration_s"] - dur_ms / 1000.0), 2) if dur_ms else 0.0
+
+    # Reuse already downloaded quality-verified audio when retrying after missing_cover (e.g. user sent a cover photo).
+    pending_audio = entry.get("pending_audio_file") or ""
+    manual_overrides_audio = bool(manual_entry and (manual_entry.get("url") or manual_entry.get("file")))
+    if audio_path is None and pending_audio and not manual_overrides_audio:
+        p_audio = Path(pending_audio)
+        if p_audio.is_file() and _is_inside_dir(p_audio, output_dir):
+            try:
+                p_info = probe(p_audio)
+                if float(p_info["format"].get("duration") or 0) >= 5.0:
+                    audio_path = p_audio
+                    audio_info = p_info
+                    source_origin = entry.get("pending_source_origin") or entry.get("source_origin") or "soundcloud"
+                    source_url = entry.get("pending_source_url") or entry.get("source_url") or ""
+                    match_mode = entry.get("pending_match_mode") or entry.get("match_mode") or "exact"
+                    fallback_thumb = entry.get("pending_fallback_thumb") or ""
+                    fallback_is_yt = bool(entry.get("pending_fallback_is_yt", False))
+                    notify(f"[{track_id}] Использую уже скачанный и проверенный аудиофайл, добавляю обложку...")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                entry["pending_audio_file"] = ""
 
     if audio_path is None and allow_external:
         _stage("🌐 Ищу на SoundCloud, YouTube и Bandcamp…")
@@ -695,6 +726,13 @@ def acquire_copy_source(
     if artwork_path is None and source_cover is not None:
         cover_source = "embedded_audio"
     if artwork_path is None and source_cover is None:
+        if audio_path is not None and _is_inside_dir(Path(audio_path), output_dir):
+            entry["pending_audio_file"] = str(audio_path)
+            entry["pending_source_origin"] = source_origin
+            entry["pending_source_url"] = source_url
+            entry["pending_match_mode"] = match_mode
+            entry["pending_fallback_thumb"] = fallback_thumb
+            entry["pending_fallback_is_yt"] = fallback_is_yt
         entry.update(status="missing_cover", last_error="Не удалось найти обложку исходного релиза.")
         return entry
 
@@ -718,6 +756,8 @@ def acquire_copy_source(
         source_url=source_url,
         cover_source=cover_source,
         cover_file=str(artwork_path) if artwork_path else "",
+        manual_cover_sig=manual_cover_sig,
+        pending_audio_file="",
         prepared_file=str(mp3_path),
         status="ready",
         last_error="",
@@ -907,6 +947,22 @@ def _dir_signature(directory: Path) -> str:
     return "|".join(items)
 
 
+def _manual_cover_signature(manual_entry: dict | None, library_dir: Path) -> str:
+    """Signature of only the manual cover fields (cover_url / cover_file) to detect custom cover updates."""
+    if not manual_entry:
+        return ""
+    cover_part = ""
+    if manual_entry.get("cover_file"):
+        cf = Path(manual_entry["cover_file"])
+        if not cf.is_absolute():
+            cf = Path(library_dir) / cf
+        cover_part = f"{manual_entry['cover_file']}:{_file_signature(cf)}"
+    cover_url = str(manual_entry.get("cover_url") or "")
+    if not cover_part and not cover_url:
+        return ""
+    return f"{cover_url}|{cover_part}"
+
+
 def _manual_entry_signature(manual_entry: dict | None, library_dir: Path) -> str:
     """Per-track manual source signature so adding a link/file/cover for track A only resets cooldown for track A."""
     if not manual_entry:
@@ -983,17 +1039,28 @@ def _save_preview_audio(source_path: Path, output_dir: Path, track_id: str) -> P
     return None
 
 
+def _is_inside_dir(path: Path, parent_dir: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(parent_dir.resolve())
+    except OSError:
+        return False
+
+
 def _cleanup_track_artifacts(output_dir: Path, entry: dict, *, library_dir: Path | None = None) -> None:
     """Remove temporary downloaded audio, previews, prepared MP3, and consumed manual sources after restore."""
     tid = str(entry["source_track_id"])
     safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", tid)
-    dl_dir = Path(output_dir) / "downloads" / safe_id
+    out_root = Path(output_dir).resolve()
+    dl_dir = out_root / "downloads" / safe_id
     if dl_dir.exists():
         shutil.rmtree(dl_dir, ignore_errors=True)
-    for field in ("prepared_file", "preview_file", "preview_source_file"):
+    for field in ("prepared_file", "preview_file", "preview_source_file", "pending_audio_file"):
         fpath = entry.get(field)
         if fpath:
-            Path(fpath).unlink(missing_ok=True)
+            target = Path(fpath)
+            # Never delete user-owned files outside output_dir (e.g. local audio in data/manual-files).
+            if _is_inside_dir(target, out_root):
+                target.unlink(missing_ok=True)
             entry[field] = ""
     if library_dir is not None:
         lib = Path(library_dir)
@@ -1064,13 +1131,25 @@ def cleanup_orphaned_artifacts(output_dir: Path, library_dir: Path, ledger: dict
                     data.pop(key, None)
                     removed["manual_entries"] += 1
                     continue
-                if isinstance(val, dict) and val.get("file") and not val.get("url") and not val.get("cover_file"):
-                    fpath = Path(val["file"])
-                    if not fpath.is_absolute():
-                        fpath = lib / fpath
-                    if not fpath.is_file():
-                        data.pop(key, None)
-                        removed["manual_entries"] += 1
+                if isinstance(val, dict) and not val.get("url"):
+                    has_file = bool(val.get("file"))
+                    has_cover = bool(val.get("cover_file"))
+                    if has_file or has_cover:
+                        file_ok = False
+                        cover_ok = False
+                        if has_file:
+                            fpath = Path(val["file"])
+                            if not fpath.is_absolute():
+                                fpath = lib / fpath
+                            file_ok = fpath.is_file()
+                        if has_cover:
+                            cpath = Path(val["cover_file"])
+                            if not cpath.is_absolute():
+                                cpath = lib / cpath
+                            cover_ok = cpath.is_file()
+                        if not file_ok and not cover_ok and not val.get("cover_url"):
+                            data.pop(key, None)
+                            removed["manual_entries"] += 1
             return data
 
         try:
@@ -1891,6 +1970,20 @@ def run_restore_pipeline(
                 continue
             if existing_led.get("status") == "restored" and existing_led.get("playback_verified"):
                 continue
+            if not only_track_id and not existing_led.get("copy_track_id"):
+                existing_copy = find_present_library_copy(state, tr.get("metadata") or {}, exclude_track_id=tid)
+                if existing_copy is not None:
+                    present_members = set((existing_copy[1].get("memberships") or {}).keys())
+                    dests_preview = _merge_destinations(
+                        existing_led.get("destinations") or {},
+                        _destinations_from_event(state, losses[tid]),
+                    )
+                    needed_members = {
+                        cid for cid, d in dests_preview.items()
+                        if d.get("kind") in ("likes", "owned_playlist")
+                    }
+                    if not needed_members or needed_members.issubset(present_members):
+                        continue
             msig = _manual_entry_signature(manual_sources_map.get(base_id(tid)), library_dir)
             if not force_retry and _cooldown_active(existing_led, library_sig, cookies_sig, msig):
                 continue
@@ -2285,14 +2378,29 @@ def build_dry_run_summary(
 
 
 def list_deleted_playlists(state: dict, ledger: dict | None = None) -> list[dict]:
-    """Find owned playlists marked 'playlist_deleted' in the ledger that can be recreated from state.json."""
+    """Find deleted owned playlists (from state deleted_collections or ledger playlist_deleted) that can be recreated."""
     account_uid = str(state.get("account_uid") or "")
-    deleted_ids: dict[str, str] = {}
+    recreated_map = (ledger or {}).get("recreated_playlists") or {}
+    deleted_ids: dict[str, dict] = {}
+
+    # 1. Playlists detected as vanished during monitor scans (works even if playlist had no missing tracks).
+    for cid, meta in (state.get("deleted_collections") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        cid_s = str(cid)
+        if cid_s in recreated_map:
+            continue
+        if str(meta.get("title") or "") == "Восстановление (временный)":
+            continue
+        deleted_ids[cid_s] = dict(meta)
+
+    # 2. Playlists marked 'playlist_deleted' in the restore ledger.
     for item in ((ledger or {}).get("tracks") or {}).values():
         for cid, dest in (item.get("destinations") or {}).items():
             if dest.get("status") == "playlist_deleted" and dest.get("kind") == "owned_playlist":
-                if not dest.get("recreated_playlist_id"):
-                    deleted_ids[str(cid)] = str(dest.get("title") or cid)
+                cid_s = str(cid)
+                if not dest.get("recreated_playlist_id") and cid_s not in recreated_map:
+                    deleted_ids.setdefault(cid_s, {"title": str(dest.get("title") or cid_s)})
 
     if not deleted_ids:
         return []
@@ -2300,24 +2408,29 @@ def list_deleted_playlists(state: dict, ledger: dict | None = None) -> list[dict
     collections = {str(c.get("id")): c for c in (state.get("collections") or []) if isinstance(c, dict)}
     tracks = state.get("tracks") or {}
     result = []
-    for cid, fallback_title in deleted_ids.items():
+    for cid, info in deleted_ids.items():
         if ":" not in cid:
             continue
         owner_uid = cid.split(":", 1)[0]
         if account_uid and owner_uid != account_uid:
             continue
-        col = collections.get(cid) or {}
-        title = str(col.get("title") or fallback_title or cid)
+        col = collections.get(cid) or info
+        title = str(col.get("title") or info.get("title") or cid)
+        if title == "Восстановление (временный)":
+            continue
         count = 0
         for rec in tracks.values():
             members = rec.get("historical_memberships") or rec.get("memberships") or {}
             if cid in members:
                 count += 1
+        if count <= 0:
+            continue
         result.append({
             "playlist_id": cid,
             "title": title,
             "visibility": str(col.get("visibility") or "private"),
             "track_count": count,
+            "deleted_at": str(info.get("deleted_at") or ""),
         })
     result.sort(key=lambda x: x["title"].lower())
     return result
@@ -2339,7 +2452,7 @@ def restore_deleted_playlist(
 
     cid = str(playlist_id)
     collections = {str(c.get("id")): c for c in (state.get("collections") or []) if isinstance(c, dict)}
-    col = collections.get(cid) or {}
+    col = collections.get(cid) or (state.get("deleted_collections") or {}).get(cid) or {}
     title = str(col.get("title") or "")
     visibility = str(col.get("visibility") or "private")
     if visibility not in ("public", "private"):
@@ -2376,12 +2489,39 @@ def restore_deleted_playlist(
         if isinstance(pair, (list, tuple)) and len(pair) >= 2 and pair[0] and pair[1]:
             cached_albums[base_id(pair[0])] = str(pair[1])
 
+    missing_album_ids: list[str] = []
+    for _, tid, rec in ordered_rows:
+        if rec.get("status") != "present":
+            continue
+        meta = rec.get("metadata") or {}
+        if meta.get("is_upload"):
+            continue
+        if not cached_albums.get(base_id(tid)) and not meta.get("album_id"):
+            missing_album_ids.append(base_id(tid))
+
+    if missing_album_ids:
+        unique_missing = list(dict.fromkeys(missing_album_ids))
+        for start in range(0, len(unique_missing), 100):
+            batch = unique_missing[start : start + 100]
+            try:
+                fetched = client.get_tracks(batch)
+            except Exception:
+                break
+            for tr_obj in fetched or []:
+                if not isinstance(tr_obj, dict) or not tr_obj.get("id"):
+                    continue
+                albums = [a for a in (tr_obj.get("albums") or []) if isinstance(a, dict) and a.get("id")]
+                if albums:
+                    cached_albums[base_id(tr_obj["id"])] = str(albums[0]["id"])
+
     refs_to_add: list[dict] = []
     skipped_unavailable = 0
     for _, tid, rec in ordered_rows:
         led = ledger_tracks.get(tid) or {}
         if rec.get("status") == "present":
-            refs_to_add.append(_track_ref(tid, cached_albums.get(base_id(tid), "")))
+            meta = rec.get("metadata") or {}
+            alb_id = cached_albums.get(base_id(tid)) or str(meta.get("album_id") or "")
+            refs_to_add.append(_track_ref(tid, alb_id))
         elif led.get("copy_track_id"):
             refs_to_add.append(_track_ref(led["copy_track_id"], led.get("copy_album_id", "")))
         else:
@@ -2406,7 +2546,12 @@ def restore_deleted_playlist(
         revision = updated_pl.get("revision", revision + 1)
         inserted += len(chunk)
 
-    # Update matching playlist_deleted destinations in ledger.
+    # Update matching playlist_deleted destinations and record recreated playlist in ledger.
+    ledger.setdefault("recreated_playlists", {})[cid] = {
+        "new_playlist_id": new_cid,
+        "title": title,
+        "recreated_at": now(),
+    }
     for item in (ledger.get("tracks") or {}).values():
         dest = (item.get("destinations") or {}).get(cid)
         if dest and dest.get("status") == "playlist_deleted":

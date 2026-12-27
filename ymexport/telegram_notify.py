@@ -136,7 +136,7 @@ def _snapshot_tracks(ledger: dict) -> dict[str, dict]:
     return snap
 
 
-def build_delta_message(ledger: dict, prev_state: dict) -> tuple[str | None, dict]:
+def build_delta_message(ledger: dict, prev_state: dict, *, only_stuck: bool = False) -> tuple[str | None, dict]:
     """Return (html_message_or_None, next_state). Silent when nothing changed."""
     prev_tracks = prev_state.get("tracks") or {}
     next_tracks = _snapshot_tracks(ledger)
@@ -150,9 +150,9 @@ def build_delta_message(ledger: dict, prev_state: dict) -> tuple[str | None, dic
         cur = next_tracks[tid]
         label = html.escape(_track_label(item))
 
-        if cur["upgraded_from_ugc_id"] and cur["upgraded_from_ugc_id"] != prev.get("upgraded_from_ugc_id"):
+        if not only_stuck and cur["upgraded_from_ugc_id"] and cur["upgraded_from_ugc_id"] != prev.get("upgraded_from_ugc_id"):
             upgraded_lines.append(f"• {label}")
-        elif cur["status"] == "restored" and prev.get("status") != "restored":
+        elif not only_stuck and cur["status"] == "restored" and prev.get("status") != "restored":
             dests = _format_dests(item)
             suffix = f" ({html.escape(dests)})" if dests else ""
             restored_lines.append(f"• {label}{suffix}")
@@ -258,13 +258,14 @@ def notify_restore_changes(
     from .pipeline import load_restore_config
 
     cfg = config if config is not None else load_restore_config()
-    if effective_notify_level(cfg) != "all":
+    level = effective_notify_level(cfg)
+    if level == "off":
         return False
     creds = load_credentials(creds_path, cfg)
     if not creds:
         return False
     prev_state = _read_state(state_path)
-    message, next_state = build_delta_message(ledger, prev_state)
+    message, next_state = build_delta_message(ledger, prev_state, only_stuck=(level == "important"))
     if not message:
         if prev_state.get("tracks") != next_state.get("tracks"):
             update_json_locked(state_path, lambda cur: {**cur, "schema": 1, "tracks": next_state["tracks"], "updated_at": now()})

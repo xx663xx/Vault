@@ -8,22 +8,43 @@ Set-Location $Root
 
 Write-Host "=== Установка Vault (Windows) ===" -ForegroundColor Cyan
 
-$SysPy = Get-Command python.exe -ErrorAction SilentlyContinue
-if (-not $SysPy) {
-    $SysPy = Get-Command py.exe -ErrorAction SilentlyContinue
+function Find-Python311 {
+    $candidates = @()
+    $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+    if ($pyLauncher -and (Test-Path $pyLauncher.Source)) {
+        $candidates += ,@($pyLauncher.Source, @("-3"))
+    }
+    foreach ($cmdName in @("python.exe", "python3.exe")) {
+        foreach ($cmd in (Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+            if ($cmd.Source -and ($cmd.Source -notmatch '\\WindowsApps\\python3?\.exe$') -and (Test-Path $cmd.Source)) {
+                $candidates += ,@($cmd.Source, @())
+            }
+        }
+    }
+    foreach ($cand in $candidates) {
+        $exe = $cand[0]
+        $prefix = $cand[1]
+        try {
+            & $exe @prefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                return $cand
+            }
+        } catch {}
+    }
+    return $null
 }
-if (-not $SysPy) {
-    throw "Не найден Python. Установи Python 3.11+ с python.org (с галочкой Add Python to PATH)."
+
+$SysPyInfo = Find-Python311
+if (-not $SysPyInfo) {
+    throw "Не найден Python 3.11+. Установи Python 3.11+ с python.org (с галочкой Add Python to PATH)."
 }
+$SysPyExe = $SysPyInfo[0]
+$SysPyArgs = $SysPyInfo[1]
 
 $VenvDir = Join-Path $Root ".venv"
 if (-not (Test-Path $VenvDir)) {
     Write-Host "Создаю виртуальное окружение .venv..."
-    if ($SysPy.Name -ieq "py.exe") {
-        & $SysPy.Source -3 -m venv $VenvDir
-    } else {
-        & $SysPy.Source -m venv $VenvDir
-    }
+    & $SysPyExe @SysPyArgs -m venv $VenvDir
 }
 
 $Py = Join-Path $VenvDir "Scripts\python.exe"

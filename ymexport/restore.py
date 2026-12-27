@@ -109,7 +109,10 @@ def matches_isrc(source, tags):
     actual = {key.casefold(): value for key, value in source['format'].get('tags', {}).items()}
     if not tags.get('isrc') or text_key(actual.get('isrc', '')) != text_key(tags['isrc']):
         return False
-    return abs(float(source['format'].get('duration', 'inf')) * 1000 - tags['duration_ms']) <= 2000
+    expected_dur = tags.get('duration_ms')
+    if expected_dur:
+        return abs(float(source['format'].get('duration', 'inf')) * 1000 - expected_dur) <= 2000
+    return float(source['format'].get('duration', '0')) >= 5.0
 
 
 def cover_index(source):

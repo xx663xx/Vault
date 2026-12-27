@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .paths import CONFIG_FILE, PROJECT_ROOT, local_timezone
 from .pipeline import load_restore_config
-from .platform_utils import IS_WINDOWS
+from .platform_utils import IS_WINDOWS, hidden_subprocess_kwargs
 
 logger = logging.getLogger("ymexport.os_scheduler")
 MACOS_LABEL = "com.ymvault.monitor"
@@ -168,11 +168,18 @@ def install_scheduler(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
     if IS_WINDOWS:
         ps1 = project_root / "scripts" / "windows" / "install-scheduler.ps1"
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(ps1),
+                "-LocalHour", str(local_h),
+                "-LocalMinute", str(local_m),
+            ],
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if res.returncode == 0:
-            return True, f"Задача YandexMusicVault установлена в Планировщике заданий Windows ({hour:02d}:{minute:02d})."
+            tz_note = f" (локально {local_h:02d}:{local_m:02d})" if (local_h, local_m) != (hour, minute) else ""
+            return True, f"Задача YandexMusicVault установлена в Планировщике заданий Windows ({hour:02d}:{minute:02d}{tz_note})."
         return False, "Не удалось установить задачу в Планировщике заданий Windows."
 
     units = render_systemd_monitor_units(project_root, hour, minute, tz_name)
@@ -224,6 +231,7 @@ def uninstall_scheduler(project_root: Path = PROJECT_ROOT) -> tuple[bool, str]:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         return res.returncode == 0, "Задача Windows удалена." if res.returncode == 0 else "Ошибка удаления задачи Windows."
 
@@ -243,6 +251,7 @@ def is_scheduler_installed() -> bool:
             ["powershell", "-NoProfile", "-Command",
              "if (Get-ScheduledTask -TaskName 'YandexMusicVault' -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"],
             capture_output=True, check=False,
+            **hidden_subprocess_kwargs(),
         )
         return res.returncode == 0
     return (Path.home() / ".config" / "systemd" / "user" / f"{LINUX_MONITOR_UNIT}.timer").is_file()
@@ -297,6 +306,7 @@ def install_telegram_bot_service(project_root: Path = PROJECT_ROOT) -> tuple[boo
         res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         return (
             res.returncode == 0,
@@ -343,6 +353,7 @@ def uninstall_telegram_bot_service(project_root: Path = PROJECT_ROOT) -> tuple[b
         res = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         return res.returncode == 0, "Фоновый Telegram-бот удален из Windows." if res.returncode == 0 else "Ошибка удаления."
 

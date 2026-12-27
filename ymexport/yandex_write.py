@@ -109,7 +109,7 @@ class YandexWriteClient:
                     if detail and exc.code not in messages:
                         msg += f" {detail}"
                     raise ApiError(msg, exc.code) from None
-                wait = exc.headers.get("Retry-After", "")
+                wait = ((exc.headers.get("Retry-After") if exc.headers else "") or "").strip()
                 self.sleep(min(60, max(1, float(wait))) if wait.isdigit() else 2 ** attempt)
             except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError,
                     OSError, http.client.HTTPException):
